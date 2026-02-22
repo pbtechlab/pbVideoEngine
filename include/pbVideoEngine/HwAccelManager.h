@@ -6,11 +6,11 @@
  *  - プラットフォーム上の利用可能なHWアクセル列挙
  *  - HWデコーダ/エンコーダの初期化
  *  - HW失敗時のSWフォールバック判断
- *  - HWコンテキスト（AVHWDeviceContext）の管理
+ *  - HWコンテキストの管理
  *
  * 優先順位:
- *  macOS: VideoToolbox → SW
- *  Windows: D3D11VA → QSV → NVENC → AMF → SW
+ *  macOS: VideoToolbox
+ *  Windows: D3D11VA (Media Foundation連携)
  */
 
 #pragma once
@@ -19,9 +19,6 @@
 #include <vector>
 #include <memory>
 #include <string>
-
-struct AVCodecContext;
-struct AVBufferRef;
 
 namespace pbve {
 
@@ -55,29 +52,24 @@ public:
     bool initHwDevice(HwAccelType type);
 
     /**
-     * @brief AVHWDeviceContextへのポインタを返す（FFmpeg内部用）
-     */
-    AVBufferRef* getHwDeviceContext() const;
-
-    /**
      * @brief アクティブなHWアクセル種別を返す
      */
     HwAccelType getActiveType() const;
 
     /**
      * @brief 指定コーデック・HWアクセルの組み合わせで
-     *        HWデコーダ名を返す（FFmpeg codec name）
+     *        HWデコーダ識別名を返す
      * @param codec 動画コーデック
      * @param hwType HWアクセル種別
-     * @return FFmpeg デコーダ名（例: "h264_videotoolbox"）
+     * @return デコーダ識別名（例: "videotoolbox", "d3d11va"）
      *         対応なし=空文字列
      */
     std::string getHwDecoderName(VideoCodec codec, HwAccelType hwType) const;
 
     /**
      * @brief 指定コーデック・HWアクセルの組み合わせで
-     *        HWエンコーダ名を返す
-     * @return FFmpeg エンコーダ名（例: "h264_nvenc"）
+     *        HWエンコーダ識別名を返す
+     * @return エンコーダ識別名（例: "videotoolbox", "nvenc"）
      *         対応なし=空文字列
      */
     std::string getHwEncoderName(VideoCodec codec, HwAccelType hwType) const;

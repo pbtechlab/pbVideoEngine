@@ -3,7 +3,7 @@
  * @brief 音声処理（サンプルレート変換・ビット深度変換・チャンネルリマップ）
  *
  * 責務:
- *  - swresampleを使ったサンプルレート変換
+ *  - ネイティブAPIを使ったサンプルレート変換
  *  - ビット深度変換（8/16/24/32bit int, 32/64bit float）
  *  - チャンネルリマップ（最大64ch対応）
  *  - インターリーブ ⇔ 平面形式変換
@@ -14,8 +14,6 @@
 
 #include "Types.h"
 #include <memory>
-
-struct SwrContext;
 
 namespace pbve {
 
@@ -36,7 +34,7 @@ struct AudioConvertParams {
 
 /**
  * @class AudioProcessor
- * @brief swresampleベースの音声変換プロセッサ
+ * @brief ネイティブAPIベースの音声変換プロセッサ
  *
  * ## 対応変換
  *  - サンプルレート: 8000Hz〜192000Hz（任意）

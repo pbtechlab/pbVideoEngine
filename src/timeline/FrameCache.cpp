@@ -6,6 +6,9 @@
  * スレッドセーフ: std::mutex で保護
  */
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "pbVideoEngine/FrameCache.h"
 
 #include <map>

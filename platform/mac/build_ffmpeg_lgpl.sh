@@ -44,7 +44,6 @@ BREW_DEPS=(
     "opus"          # Opus (BSD)
     "libvorbis"     # Vorbis (BSD)
     "flac"          # FLAC (LGPL)
-    "lame"          # MP3 libmp3lame (LGPL)
     "libaom"        # AV1 libaom (LGPL)
     "libdav1d"      # AV1 dav1d decoder (BSD) - 高速デコード
 )
@@ -90,10 +89,11 @@ echo "  --enable-audiotoolbox  (AAC HWエンコード)"
 echo "  --enable-libvpx        (VP8/VP9)"
 echo "  --enable-libopus       (Opus)"
 echo "  --enable-libvorbis     (Vorbis)"
-echo "  --enable-libmp3lame    (MP3 - LGPL)"
 echo "  --enable-libaom        (AV1)"
 echo "  --enable-libdav1d      (AV1 decode - 高速)"
 echo "  --enable-libflac       (FLAC)"
+echo "  --disable-decoder=h264,hevc  (FFmpeg内蔵H.264/HEVCデコーダを無効化)"
+echo "  --disable-encoder=h264,hevc  (FFmpeg内蔵H.264/HEVCエンコーダを無効化)"
 
 ./configure \
   --prefix="${INSTALL_PREFIX}" \
@@ -111,9 +111,10 @@ echo "  --enable-libflac       (FLAC)"
   --enable-libvpx \
   --enable-libopus \
   --enable-libvorbis \
-  --enable-libmp3lame \
   --enable-libaom \
   --enable-libdav1d \
+  --disable-decoder=h264,hevc \
+  --disable-encoder=h264,hevc \
   \
   --arch=arm64 \
   --target-os=darwin \

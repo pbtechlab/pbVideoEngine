@@ -3,12 +3,12 @@
  * @brief 動画・音声エンコーダ
  *
  * 責務:
- *  - AVCodecContext の初期化（HW優先、SWフォールバック）
- *  - フレームのエンコード（avcodec_send_frame / avcodec_receive_packet）
- *  - HWエンコーダへのフレームアップロード（av_hwframe_get_buffer等）
+ *  - エンコーダの初期化（OSネイティブ動画エンコーダ優先）
+ *  - フレームのエンコード
+ *  - HWエンコーダへのフレームアップロード
  *  - エンコード済みパケットのMuxerへの引き渡し
  *  - コーデック別パラメータ設定
- *    - H.264: CRF, Profile, Level
+ *    - H.264: Profile, Level（HWエンコーダ依存）
  *    - ProRes: Profile (Proxy/LT/Standard/HQ/4444)
  *    - AAC: bitrate, samplerate
  *    - HWエンコーダ固有オプション
@@ -22,11 +22,10 @@
 #include <vector>
 #include <functional>
 
-struct AVCodecContext;
-struct AVStream;
-struct AVFormatContext;
-
 namespace pbve {
+
+/// Muxer が AddStream / SetInputMediaType に必要なメディア種別
+enum class EncodedMediaKind { Unknown = 0, Video, Audio };
 
 /// エンコード済みパケット（Muxer渡し用）
 struct EncodedPacket {
@@ -37,8 +36,21 @@ struct EncodedPacket {
     TimeBase timeBase;
     bool isKeyFrame = false;
     std::vector<uint8_t> data;
+    std::shared_ptr<void> nativeSampleRef;  ///< CMSampleBufferRef / IMFSample など
 
-    bool isValid() const { return streamIndex >= 0 && !data.empty(); }
+    // Muxer が AddStream / SetInputMediaType を実行するためのメタデータ
+    // （最初の writePacket 時に Muxer 側でストリームを遅延初期化するために使用）
+    EncodedMediaKind kind = EncodedMediaKind::Unknown;
+    VideoCodec videoCodec = VideoCodec::None;  ///< kind==Video のとき
+    AudioCodec audioCodec = AudioCodec::None;  ///< kind==Audio のとき
+    int width = 0;                             ///< 動画: フレーム幅
+    int height = 0;                            ///< 動画: フレーム高さ
+    int sampleRate = 0;                        ///< 音声: サンプルレート
+    int channels = 0;                          ///< 音声: チャンネル数
+    int bitrate = 0;                           ///< 参考ビットレート [bps]
+    std::vector<uint8_t> codecConfig;          ///< SPS/PPS (H.264/HEVC) / AAC ASC 等
+
+    bool isValid() const { return streamIndex >= 0 && (!data.empty() || nativeSampleRef != nullptr); }
 };
 
 /**
@@ -57,12 +69,10 @@ public:
      * @brief エンコーダを初期化する
      * @param settings エンコード設定
      * @param hwAccelMgr HWアクセルマネージャ（nullptr=SW強制）
-     * @param outFormatCtx 出力AVFormatContext（ストリーム追加用）
      * @return 成功=true
      */
     bool init(const VideoEncodeSettings& settings,
-              HwAccelManager* hwAccelMgr,
-              AVFormatContext* outFormatCtx);
+              HwAccelManager* hwAccelMgr);
 
     /**
      * @brief ビデオフレームをエンコードする
@@ -105,8 +115,7 @@ public:
     /**
      * @brief エンコーダを初期化する
      */
-    bool init(const AudioEncodeSettings& settings,
-              AVFormatContext* outFormatCtx);
+    bool init(const AudioEncodeSettings& settings);
 
     /**
      * @brief オーディオフレームをエンコードする
@@ -160,7 +169,7 @@ public:
      */
     bool finalize();
 
-    AVFormatContext* getFormatContext() const;
+    void* getFormatContext() const;
     void close();
     PbveError getLastError() const;
 

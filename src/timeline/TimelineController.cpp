@@ -5,6 +5,9 @@
  * AudioマスタークロックとVideo PTSの同期、シーク制御、VFR対応を実装する。
  */
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "pbVideoEngine/TimelineController.h"
 #include <algorithm>
 #include <cmath>
@@ -57,7 +60,7 @@ bool TimelineController::isVideoFrameOnTime(int64_t videoPts,
 }
 
 int64_t TimelineController::resolveSeekKeyframePts(int64_t targetPts) const {
-    // 実際のGOP検索はDemuxer側でav_seek_frame(AVSEEK_FLAG_BACKWARD)が担うため、
+    // 実際のGOP検索はDemuxer側が担うため、
     // ここでは目標PTSをそのまま返す（シークはキーフレームに自動スナップされる）
     return targetPts;
 }

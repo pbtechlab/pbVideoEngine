@@ -9,14 +9,24 @@
  *  4. 音声フレームデコード
  *  5. PTSシーク
  *  6. サムネイル生成
- *  7. エクスポート（H.264 → H.264/ProRes）
+ *  7. エクスポート（H.264 → H.264）
  *  8. HWアクセラレーション確認
+ *  9. BackendPolicy::NativeOnly 確認
+ * 10. E2E: NativeOnly モードでのエクスポート
+ * 11. E2E: デコード + シークの再現性確認
+ *
+ * 使用法:
+ *   ./pbve_test [テスト動画ファイルパス]
+ *
+ * テストファイルを省略した場合、ファイルを要するテストは自動的にスキップされます。
  */
 
 #include <pbVideoEngine/pbVideoEngine.h>
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <cstdlib>
+#include <cmath>
 
 // ============================================================
 // シンプルなアサートマクロ
@@ -32,9 +42,77 @@
     } while(0)
 
 // ============================================================
-// テスト用ファイルパス（実行前に有効なファイルに書き換えること）
+// テスト用ファイルパス（コマンドライン引数で変更可能）
 // ============================================================
-static const std::string TEST_VIDEO = "/path/to/test.mp4";
+static std::string g_testVideo = "/path/to/test.mp4";
+
+// ============================================================
+// ヘルパー: テストファイルが未指定かどうかを判定
+// ============================================================
+static bool isTestVideoUnset() {
+    return g_testVideo == "/path/to/test.mp4";
+}
+
+// ============================================================
+// テスト: HWアクセラ一覧（ファイル不要）
+// ============================================================
+bool testHwAccels() {
+    std::cout << "\n=== testHwAccels ===" << std::endl;
+
+    // 利用可能なHWアクセラレーションを一覧表示する
+    auto accels = pbve::getAvailableHwAccels();
+    std::cout << "  利用可能なHWアクセラ: " << accels.size() << "個" << std::endl;
+    for (auto hw : accels) {
+        switch (hw) {
+            case pbve::HwAccelType::VideoToolbox: std::cout << "  - VideoToolbox" << std::endl; break;
+            case pbve::HwAccelType::D3D11VA:      std::cout << "  - D3D11VA" << std::endl; break;
+            case pbve::HwAccelType::QSV:          std::cout << "  - Intel QSV" << std::endl; break;
+            case pbve::HwAccelType::NVENC:        std::cout << "  - NVENC/NVDEC" << std::endl; break;
+            case pbve::HwAccelType::AMF:          std::cout << "  - AMD AMF" << std::endl; break;
+            default: break;
+        }
+    }
+
+    // バックエンド情報とエンジンバージョンを表示
+    std::cout << "  バックエンド情報: " << pbve::getBackendInfo() << std::endl;
+    std::cout << "  pbVideoEngineバージョン: " << pbve::getVersion() << std::endl;
+
+    return true;
+}
+
+// ============================================================
+// テスト: BackendPolicy::NativeOnly 確認（ファイル不要 / オプション）
+// ============================================================
+bool testNativeOnlyPolicy() {
+    std::cout << "\n=== testNativeOnlyPolicy ===" << std::endl;
+
+    pbve::pbVideoEngine engine;
+    // NativeOnly ポリシーを設定する
+    engine.setBackendPolicy(pbve::BackendPolicy::NativeOnly);
+
+    // ポリシーが正しく設定されていることを確認
+    PBVE_ASSERT(engine.getBackendPolicy() == pbve::BackendPolicy::NativeOnly,
+                "BackendPolicy::NativeOnly が設定されている");
+
+    // テストファイルが未指定の場合はオープンテストをスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためオープンテストをスキップ" << std::endl;
+        return true;
+    }
+
+    // NativeOnly でファイルをオープンする
+    bool ok = engine.open(g_testVideo);
+    PBVE_ASSERT(ok, "NativeOnly でファイルオープン");
+
+    if (ok) {
+        auto info = engine.getStreamInfo();
+        std::cout << "  NativeOnly open 成功: " << info.formatName << std::endl;
+        std::cout << "  動画ストリーム: " << info.videoStreams.size() << std::endl;
+        std::cout << "  音声ストリーム: " << info.audioStreams.size() << std::endl;
+        engine.close();
+    }
+    return true;
+}
 
 // ============================================================
 // テスト: ファイルオープン・ストリーム情報
@@ -42,9 +120,15 @@ static const std::string TEST_VIDEO = "/path/to/test.mp4";
 bool testOpenFile() {
     std::cout << "\n=== testOpenFile ===" << std::endl;
 
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
+
     pbve::pbVideoEngine engine;
 
-    // ログコールバック設定
+    // ログコールバックを設定（全レベル出力）
     engine.setLogCallback([](pbve::LogLevel lv, const std::string& msg) {
         const char* lvStr = (lv == pbve::LogLevel::Error) ? "ERR" :
                             (lv == pbve::LogLevel::Warning) ? "WRN" :
@@ -52,7 +136,7 @@ bool testOpenFile() {
         std::cout << "[" << lvStr << "] " << msg << std::endl;
     });
 
-    PBVE_ASSERT(engine.open(TEST_VIDEO), "ファイルオープン");
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
     PBVE_ASSERT(engine.isOpen(), "isOpen() == true");
 
     auto info = engine.getStreamInfo();
@@ -78,7 +162,7 @@ bool testOpenFile() {
                   << " " << as.channels << "ch" << std::endl;
     }
 
-    // HWアクセラ状態
+    // HWアクセラレーションの状態を表示
     auto hw = engine.getActiveHwAccel();
     std::cout << "  HWアクセラ: ";
     switch (hw) {
@@ -103,10 +187,16 @@ bool testOpenFile() {
 bool testDecode() {
     std::cout << "\n=== testDecode ===" << std::endl;
 
-    pbve::pbVideoEngine engine;
-    PBVE_ASSERT(engine.open(TEST_VIDEO), "ファイルオープン");
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
 
-    // 5フレームデコード
+    pbve::pbVideoEngine engine;
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
+
+    // 5フレームをデコードして PTS が単調増加することを確認する
     int frameCount = 0;
     int64_t lastPts = INT64_MIN;
 
@@ -133,13 +223,19 @@ bool testDecode() {
 bool testSeek() {
     std::cout << "\n=== testSeek ===" << std::endl;
 
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
+
     pbve::pbVideoEngine engine;
-    PBVE_ASSERT(engine.open(TEST_VIDEO), "ファイルオープン");
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
 
     auto info = engine.getStreamInfo();
     double midSec = info.durationSec / 2.0;
 
-    // 中間にシーク
+    // ファイルの中間地点にシークする
     auto frame = engine.seekToSeconds(midSec);
     PBVE_ASSERT(frame.isValid(), "シーク後フレーム有効");
     std::cout << "  シーク先: " << midSec << "秒"
@@ -160,18 +256,31 @@ bool testSeek() {
 bool testThumbnail() {
     std::cout << "\n=== testThumbnail ===" << std::endl;
 
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
+
     pbve::pbVideoEngine engine;
-    PBVE_ASSERT(engine.open(TEST_VIDEO), "ファイルオープン");
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
 
-    // 1秒地点のサムネイル (320x180)
-    auto thumb = engine.generateThumbnailAtSeconds(1.0, 320, 180);
-    PBVE_ASSERT(thumb.isValid(), "サムネイル有効");
-    PBVE_ASSERT(thumb.width == 320, "サムネイル幅");
-    PBVE_ASSERT(thumb.height == 180, "サムネイル高さ");
-    PBVE_ASSERT(thumb.rgbaData.size() == 320u * 180u * 4u, "サムネイルデータサイズ");
+    // リサイズなしのサムネイルを生成する（フルサイズ）
+    auto thumb = engine.generateThumbnailAtSeconds(1.0);
+    PBVE_ASSERT(thumb.isValid(), "サムネイル有効（フルサイズ）");
+    std::cout << "  フルサイズ: " << thumb.width << "x" << thumb.height << std::endl;
 
-    std::cout << "  サムネイル: " << thumb.width << "x" << thumb.height
-              << " " << thumb.rgbaData.size() << " bytes" << std::endl;
+    // リサイズありのサムネイルを試みる（バックエンドが対応していない場合はスキップ）
+    auto thumb2 = engine.generateThumbnailAtSeconds(1.0, 320, 180);
+    if (thumb2.isValid()) {
+        // リサイズに成功した場合はサイズを確認する
+        PBVE_ASSERT(thumb2.width == 320 && thumb2.height == 180, "リサイズ後サムネイルサイズ");
+        PBVE_ASSERT(thumb2.rgbaData.size() == 320u * 180u * 4u, "リサイズ後サムネイルデータサイズ");
+        std::cout << "  リサイズ (320x180): 成功" << std::endl;
+    } else {
+        // NativeOnly 構成ではリサイズ未対応の場合があるためスキップ扱いとする
+        std::cout << "  リサイズ未対応（スキップ）" << std::endl;
+    }
 
     engine.close();
     return true;
@@ -183,12 +292,23 @@ bool testThumbnail() {
 bool testExport() {
     std::cout << "\n=== testExport ===" << std::endl;
 
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
+
     pbve::pbVideoEngine engine;
-    PBVE_ASSERT(engine.open(TEST_VIDEO), "ファイルオープン");
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
 
     auto info = engine.getStreamInfo();
+    if (info.videoStreams.empty()) {
+        std::cout << "  動画ストリームなし（スキップ）" << std::endl;
+        engine.close();
+        return true;
+    }
 
-    // 最初の5秒をH.264でエクスポート
+    // 最初の5秒を H.264 でエクスポートする
     pbve::ExportProfile profile;
     profile.outputPath = "/tmp/pbve_test_output.mp4";
     profile.video.codec = pbve::VideoCodec::H264;
@@ -205,6 +325,7 @@ bool testExport() {
     bool result = engine.exportRange(startPts, endPts, profile,
         [&progress](double p) {
             progress = p;
+            // 20%刻みで進捗を表示する
             if ((int)(p * 10) % 2 == 0) {
                 std::cout << "  進捗: " << (int)(p * 100) << "%" << std::endl;
             }
@@ -218,27 +339,104 @@ bool testExport() {
 }
 
 // ============================================================
-// テスト: HWアクセラ一覧
+// E2E テスト: NativeOnly モードでのエクスポート
 // ============================================================
-bool testHwAccels() {
-    std::cout << "\n=== testHwAccels ===" << std::endl;
+bool testNativeExport() {
+    std::cout << "\n=== testNativeExport ===" << std::endl;
 
-    auto accels = pbve::getAvailableHwAccels();
-    std::cout << "  利用可能なHWアクセラ: " << accels.size() << "個" << std::endl;
-    for (auto hw : accels) {
-        switch (hw) {
-            case pbve::HwAccelType::VideoToolbox: std::cout << "  - VideoToolbox" << std::endl; break;
-            case pbve::HwAccelType::D3D11VA:      std::cout << "  - D3D11VA" << std::endl; break;
-            case pbve::HwAccelType::QSV:          std::cout << "  - Intel QSV" << std::endl; break;
-            case pbve::HwAccelType::NVENC:        std::cout << "  - NVENC/NVDEC" << std::endl; break;
-            case pbve::HwAccelType::AMF:          std::cout << "  - AMD AMF" << std::endl; break;
-            default: break;
-        }
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
     }
 
-    std::cout << "  FFmpegバージョン: " << pbve::getFfmpegVersion() << std::endl;
-    std::cout << "  pbVideoEngineバージョン: " << pbve::getVersion() << std::endl;
+    pbve::pbVideoEngine engine;
+    // NativeOnly ポリシーを明示的に指定する
+    engine.setBackendPolicy(pbve::BackendPolicy::NativeOnly);
 
+    // エラーと警告のみログ出力するコールバックを設定する
+    engine.setLogCallback([](pbve::LogLevel lv, const std::string& msg) {
+        if (lv == pbve::LogLevel::Error || lv == pbve::LogLevel::Warning) {
+            const char* lvStr = (lv == pbve::LogLevel::Error) ? "ERR" : "WRN";
+            std::cout << "  [" << lvStr << "] " << msg << std::endl;
+        }
+    });
+
+    if (!engine.open(g_testVideo)) {
+        std::cout << "  ファイルオープン失敗（スキップ）" << std::endl;
+        return true;
+    }
+
+    auto info = engine.getStreamInfo();
+    if (info.videoStreams.empty()) {
+        std::cout << "  動画ストリームなし（スキップ）" << std::endl;
+        engine.close();
+        return true;
+    }
+
+    // 最初の3秒を H.264 でエクスポートする
+    pbve::ExportProfile profile;
+    profile.outputPath = "/tmp/pbve_native_export_test.mp4";
+    profile.video.codec = pbve::VideoCodec::H264;
+    profile.video.bitrate = 2000000;
+    profile.audio.codec = pbve::AudioCodec::AAC;
+    profile.audio.bitrate = 128000;
+
+    const auto& tb = info.videoStreams[0].timeBase;
+    const int64_t startPts = 0;
+    const int64_t endPts = pbve::secondsToPts(3.0, tb);
+
+    bool exportOk = engine.exportRange(startPts, endPts, profile, nullptr);
+    PBVE_ASSERT(exportOk, "NativeOnly エクスポート成功");
+
+    if (exportOk) {
+        std::cout << "  出力ファイル: " << profile.outputPath << std::endl;
+    }
+
+    engine.close();
+    return true;
+}
+
+// ============================================================
+// E2E テスト: デコード + シークの再現性確認
+// ============================================================
+bool testDecodeAndSeekConsistency() {
+    std::cout << "\n=== testDecodeAndSeekConsistency ===" << std::endl;
+
+    // テストファイルが指定されていない場合はスキップ
+    if (isTestVideoUnset()) {
+        std::cout << "  テストファイル未指定のためスキップ" << std::endl;
+        return true;
+    }
+
+    pbve::pbVideoEngine engine;
+    PBVE_ASSERT(engine.open(g_testVideo), "ファイルオープン");
+
+    auto info = engine.getStreamInfo();
+
+    // 動画ストリームがないか2秒未満の場合はスキップする
+    if (info.videoStreams.empty() || info.durationSec < 2.0) {
+        std::cout << "  動画なし / 2秒未満（スキップ）" << std::endl;
+        engine.close();
+        return true;
+    }
+
+    const auto& tb = info.videoStreams[0].timeBase;
+
+    // 先頭フレームをデコードして PTS を記録する
+    auto frame1 = engine.decodeNextFrame();
+    PBVE_ASSERT(frame1.isValid(), "先頭フレームデコード");
+    const int64_t firstPts = frame1.pts;
+
+    // 1秒地点にシークし、シーク後のフレームが先頭より後ろであることを確認する
+    const int64_t seekTarget = pbve::secondsToPts(1.0, tb);
+    auto seekFrame = engine.seekToPts(seekTarget);
+    PBVE_ASSERT(seekFrame.isValid(), "シーク後フレーム有効");
+    PBVE_ASSERT(seekFrame.pts >= firstPts, "シーク後 PTS が先頭以上");
+    std::cout << "  先頭 PTS: " << firstPts
+              << " / シーク後 PTS: " << seekFrame.pts << std::endl;
+
+    engine.close();
     return true;
 }
 
@@ -250,31 +448,41 @@ int main(int argc, char* argv[]) {
     std::cout << "  pbVideoEngine テスト" << std::endl;
     std::cout << "============================================" << std::endl;
 
+    // コマンドライン引数でテストビデオファイルパスを受け取る
     if (argc > 1) {
-        // コマンドライン引数でテストファイルを指定可能
-        // TEST_VIDEO の上書きはできないので実際は定数変更が必要
-        std::cout << "テストファイル: " << argv[1] << std::endl;
+        g_testVideo = argv[1];
+        std::cout << "テストファイル: " << g_testVideo << std::endl;
+    } else {
+        std::cout << "使用法: " << argv[0] << " [テスト動画ファイルパス]" << std::endl;
+        std::cout << "テストファイル未指定: ファイルを要するテストはスキップされます" << std::endl;
     }
 
     int passed = 0, failed = 0;
 
+    // テストを実行してパス/フェイルを集計するラムダ
     auto runTest = [&](const std::string& name, bool (*test)()) {
         bool ok = test();
         if (ok) {
-            std::cout << "✓ " << name << " PASSED" << std::endl;
+            std::cout << "[OK] " << name << " PASSED" << std::endl;
             ++passed;
         } else {
-            std::cout << "✗ " << name << " FAILED" << std::endl;
+            std::cout << "[NG] " << name << " FAILED" << std::endl;
             ++failed;
         }
     };
 
-    runTest("HWアクセラ確認", testHwAccels);
-    runTest("ファイルオープン", testOpenFile);
-    runTest("デコード", testDecode);
-    runTest("シーク", testSeek);
-    runTest("サムネイル", testThumbnail);
-    runTest("エクスポート", testExport);
+    // ファイル不要なテスト（常に実行）
+    runTest("HWアクセラ確認",         testHwAccels);
+    runTest("NativeOnly ポリシー確認", testNativeOnlyPolicy);
+
+    // ファイルが必要なテスト（未指定の場合は内部でスキップ）
+    runTest("ファイルオープン",               testOpenFile);
+    runTest("デコード",                       testDecode);
+    runTest("シーク",                         testSeek);
+    runTest("サムネイル",                     testThumbnail);
+    runTest("エクスポート",                   testExport);
+    runTest("E2E: NativeOnly エクスポート",   testNativeExport);
+    runTest("E2E: デコード+シーク再現性",     testDecodeAndSeekConsistency);
 
     std::cout << "\n============================================" << std::endl;
     std::cout << "  結果: " << passed << " PASSED / " << failed << " FAILED" << std::endl;

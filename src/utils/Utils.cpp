@@ -3,6 +3,9 @@
  * @brief 共通ユーティリティ実装（型変換・ロギング等）
  */
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "pbVideoEngine/Types.h"
 
 namespace pbve {

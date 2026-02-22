@@ -112,8 +112,8 @@ enum class AudioCodec {
     PCM_S32LE,   ///< PCM 32bit signed little-endian
     PCM_F32LE,   ///< PCM 32bit float little-endian
     PCM_F64LE,   ///< PCM 64bit float little-endian
-    AAC,         ///< AAC (FFmpeg native encoder)
-    MP3,         ///< MP3 (FFmpeg native encoder)
+    AAC,         ///< AAC
+    MP3,         ///< MP3
     Opus,        ///< Opus
     FLAC,        ///< FLAC
     Vorbis,      ///< Vorbis
@@ -132,6 +132,17 @@ enum class HwAccelType {
     QSV,           ///< Intel Quick Sync Video
     NVENC,         ///< NVIDIA NVENC/NVDEC
     AMF,           ///< AMD AMF
+};
+
+// ============================================================
+// バックエンド制御
+// ============================================================
+
+/// 各OS実装を共通APIで切り替えるためのバックエンド選択ポリシー
+enum class BackendPolicy {
+    Auto = 0,     ///< OSネイティブを優先（プラットフォーム自動選択）
+    NativeOnly,   ///< OSネイティブ実装のみを使用（FFmpegフォールバック禁止）
+    FfmpegOnly,   ///< 予約（現バージョンでは使用不可）
 };
 
 // ============================================================
@@ -171,7 +182,7 @@ struct AudioFrame {
     int numSamples = 0;            ///< このフレームのサンプル数
     SampleFormat format = SampleFormat::None;
 
-    /// チャンネルレイアウト（FFmpeg AVChannelLayout互換）
+    /// チャンネルレイアウト
     uint64_t channelLayout = 0;
 
     /// データ（平面形式の場合はchannels分、インターリーブは[0]のみ）
@@ -201,8 +212,10 @@ struct VideoStreamInfo {
     int64_t bitrate = 0;         ///< [bps]
     PixelFormat pixelFormat = PixelFormat::None;
     bool isVFR = false;          ///< 可変フレームレートか
-    std::string codecName;       ///< FFmpeg codecName文字列
+    std::string codecName;       ///< コーデック識別名
     std::string profile;         ///< コーデックプロファイル（例: "High"）
+    std::vector<uint8_t> codecConfig;   ///< avcC/hvcC等のコーデック設定データ（コンテナ由来）
+    int nalLengthSize = 4;              ///< length-prefixed NAL長フィールドバイト数（通常4）
 };
 
 /// 音声ストリーム情報

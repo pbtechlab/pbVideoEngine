@@ -1,13 +1,12 @@
 @echo off
 :: ============================================================
-:: Windows ビルドスクリプト (MSVC 2022)
+:: Windows ビルドスクリプト (MSVC 2022, Native-only)
 :: ============================================================
 ::
 :: 前提条件:
 ::   - Visual Studio 2022 (MSVC)
 ::   - CMake 3.20+
-::   - vcpkg (FFmpegインストール済み)
-::     vcpkg install "ffmpeg[core,avformat,avcodec,swresample,swscale,avfilter]:x64-windows"
+::   - Windows 10 SDK
 ::
 :: 使い方:
 ::   build_windows.bat [Debug|Release]
@@ -23,35 +22,10 @@ set PROJECT_ROOT=%SCRIPT_DIR%..\..
 set BUILD_DIR=%PROJECT_ROOT%\build\windows
 
 echo ======================================================
-echo   pbVideoEngine Windows Build
+echo   pbVideoEngine Windows Build (Native-only)
 echo   Build type: %BUILD_TYPE%
 echo   Output: %BUILD_DIR%
 echo ======================================================
-echo.
-
-:: ============================================================
-:: vcpkg 確認
-:: ============================================================
-if "%VCPKG_ROOT%"=="" (
-    set VCPKG_ROOT=C:\vcpkg
-)
-
-if not exist "%VCPKG_ROOT%\vcpkg.exe" (
-    echo [ERROR] vcpkgが見つかりません: %VCPKG_ROOT%
-    echo.
-    echo インストール方法:
-    echo   git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-    echo   C:\vcpkg\bootstrap-vcpkg.bat
-    echo   C:\vcpkg\vcpkg install "ffmpeg[core,avformat,avcodec,swresample,swscale,avfilter]:x64-windows"
-    exit /b 1
-)
-
-echo [vcpkg] FFmpeg確認中...
-"%VCPKG_ROOT%\vcpkg" list ffmpeg 2>nul | findstr "ffmpeg"
-if errorlevel 1 (
-    echo [INFO] FFmpegをインストールします...
-    "%VCPKG_ROOT%\vcpkg" install "ffmpeg[core,avformat,avcodec,swresample,swscale,avfilter]:x64-windows"
-)
 echo.
 
 :: ============================================================
@@ -65,10 +39,8 @@ cmake ^
     -G "Visual Studio 17 2022" ^
     -A x64 ^
     -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
-    -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
-    -DVCPKG_TARGET_TRIPLET=x64-windows ^
     -DPBVE_BUILD_SHARED=ON ^
-    -DPBVE_BUILD_TESTS=OFF ^
+    -DPBVE_BUILD_TESTS=ON ^
     -DCMAKE_INSTALL_PREFIX="%BUILD_DIR%\install"
 
 if errorlevel 1 (
@@ -102,11 +74,5 @@ echo   DLL:    %BUILD_DIR%\install\bin\pbVideoEngine.dll
 echo   LIB:    %BUILD_DIR%\install\lib\pbVideoEngine.lib
 echo   ヘッダ: %BUILD_DIR%\install\include\pbVideoEngine\
 echo ======================================================
-echo.
-echo LGPL配布義務:
-echo   1. pbVideoEngine.dll を動的リンクで配布すること
-echo   2. FFmpegのDLL (avformat-xx.dll等) を同梱すること
-echo   3. FFmpegのソースコードへのリンクまたはソースを提供すること
-echo   4. LGPLライセンス文を同梱すること
 
 endlocal

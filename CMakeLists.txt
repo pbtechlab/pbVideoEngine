@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pbVideoEngine VERSION 1.0.0 LANGUAGES CXX)
+project(pbVideoEngine VERSION 1.0.0 LANGUAGES CXX OBJCXX)
 
 # ============================================================
 # C++17 必須
@@ -40,16 +40,29 @@ endif()
 # ============================================================
 set(PBVE_SOURCES
     src/core/pbVideoEngine.cpp
-    src/core/Demuxer.cpp
     src/codec/Decoder.cpp
     src/codec/Encoder.cpp
+    src/codec/NativeCodecProvider.cpp
+    src/providers/ProviderFactory.cpp
+    src/providers/mac/VideoToolboxProvider.cpp
+    src/providers/win/MediaFoundationProvider.cpp
     src/audio/AudioProcessor.cpp
     src/filter/FilterGraph.cpp
     src/timeline/TimelineController.cpp
+    src/timeline/SeekPlanner.cpp
     src/timeline/FrameCache.cpp
     src/hwaccel/HwAccelManager.cpp
     src/utils/Utils.cpp
 )
+
+if(APPLE)
+    list(APPEND PBVE_SOURCES src/core/Demuxer.mm)
+    list(APPEND PBVE_SOURCES src/codec/Muxer.mm)
+else()
+    list(APPEND PBVE_SOURCES src/core/Demuxer.cpp)
+    list(APPEND PBVE_SOURCES src/codec/Muxer.cpp)
+    list(APPEND PBVE_SOURCES src/providers/win/WinUtils.cpp)
+endif()
 
 set(PBVE_HEADERS
     include/pbVideoEngine/pbVideoEngine.h
@@ -57,9 +70,11 @@ set(PBVE_HEADERS
     include/pbVideoEngine/Demuxer.h
     include/pbVideoEngine/Decoder.h
     include/pbVideoEngine/Encoder.h
+    include/pbVideoEngine/NativeCodecProvider.h
     include/pbVideoEngine/AudioProcessor.h
     include/pbVideoEngine/FilterGraph.h
     include/pbVideoEngine/TimelineController.h
+    include/pbVideoEngine/SeekPlanner.h
     include/pbVideoEngine/FrameCache.h
     include/pbVideoEngine/HwAccelManager.h
 )
@@ -67,6 +82,10 @@ set(PBVE_HEADERS
 # ============================================================
 # ライブラリターゲット
 # ============================================================
+# Windows DLL: 全シンボルを自動エクスポート（インポートライブラリ生成のため）
+if(WIN32)
+    set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 if(PBVE_BUILD_SHARED)
     add_library(pbVideoEngine SHARED ${PBVE_SOURCES} ${PBVE_HEADERS})
     # 共有ライブラリ: LGPLコンプライアンスのために動的リンクが必要
@@ -88,13 +107,7 @@ target_include_directories(pbVideoEngine
 # プラットフォーム固有のリンク設定（各PlatformXxx.cmakeで定義）
 target_link_libraries(pbVideoEngine
     PRIVATE
-        ${PBVE_FFMPEG_LIBRARIES}
         ${PBVE_PLATFORM_LIBRARIES}
-)
-
-target_include_directories(pbVideoEngine
-    PRIVATE
-        ${PBVE_FFMPEG_INCLUDE_DIRS}
 )
 
 # プリプロセッサ定義
@@ -112,7 +125,7 @@ endif()
 # コンパイラ警告
 # ============================================================
 if(MSVC)
-    target_compile_options(pbVideoEngine PRIVATE /W4 /WX-)
+    target_compile_options(pbVideoEngine PRIVATE /W4 /WX- /utf-8)
 else()
     target_compile_options(pbVideoEngine PRIVATE
         -Wall -Wextra -Wpedantic -Wno-unused-parameter
@@ -139,5 +152,6 @@ install(DIRECTORY include/
 # テスト
 # ============================================================
 if(PBVE_BUILD_TESTS)
+    enable_testing()
     add_subdirectory(tests)
 endif()

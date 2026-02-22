@@ -1,242 +1,362 @@
-/**
- * @file Demuxer.cpp
- * @brief コンテナデマルチプレクサ実装
- *
- * - avformat_open_input / avformat_find_stream_info を使用
- * - av_find_best_stream で動画・音声ストリームを自動選択
- * - av_seek_frame(AVSEEK_FLAG_BACKWARD) でキーフレームシーク
- * - VFR検出: avg_frame_rateとr_frame_rateの差異で判定
- * - 破損ファイル対応: 読み込みエラーは PbveError::IoError で返す
- */
-
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "pbVideoEngine/Demuxer.h"
 
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavcodec/avcodec.h>
-#include <libavutil/avutil.h>
-}
+#if defined(_WIN32)
 
-#include <sstream>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <wrl/client.h>
+#include <windows.h>
+
+#include <mutex>
+#include <vector>
+#include <string>
 
 namespace pbve {
+namespace {
+using Microsoft::WRL::ComPtr;
 
-// ============================================================
-// コーデックID → enum変換
-// ============================================================
-
-static VideoCodec avCodecIdToVideoCodec(AVCodecID id) {
-    switch (id) {
-        case AV_CODEC_ID_H264:       return VideoCodec::H264;
-        case AV_CODEC_ID_HEVC:       return VideoCodec::HEVC;
-        case AV_CODEC_ID_PRORES:     return VideoCodec::ProRes;
-        case AV_CODEC_ID_VP8:        return VideoCodec::VP8;
-        case AV_CODEC_ID_VP9:        return VideoCodec::VP9;
-        case AV_CODEC_ID_AV1:        return VideoCodec::AV1;
-        case AV_CODEC_ID_MPEG2VIDEO: return VideoCodec::MPEG2Video;
-        case AV_CODEC_ID_MPEG4:      return VideoCodec::MPEG4;
-        case AV_CODEC_ID_WMV3:       return VideoCodec::WMV3;
-        case AV_CODEC_ID_VC1:        return VideoCodec::VC1;
-        case AV_CODEC_ID_THEORA:     return VideoCodec::Theora;
-        case AV_CODEC_ID_MJPEG:      return VideoCodec::MJPEG;
-        default:                     return VideoCodec::None;
+bool ensureMfStarted() {
+    static bool initialized = false;
+    static bool ok = false;
+    if (!initialized) {
+        initialized = true;
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+            hr = MFStartup(MF_VERSION);
+            ok = SUCCEEDED(hr);
+        }
     }
+    return ok;
 }
 
-static AudioCodec avCodecIdToAudioCodec(AVCodecID id) {
-    switch (id) {
-        case AV_CODEC_ID_PCM_S16LE: return AudioCodec::PCM_S16LE;
-        case AV_CODEC_ID_PCM_S24LE: return AudioCodec::PCM_S24LE;
-        case AV_CODEC_ID_PCM_S32LE: return AudioCodec::PCM_S32LE;
-        case AV_CODEC_ID_PCM_F32LE: return AudioCodec::PCM_F32LE;
-        case AV_CODEC_ID_PCM_F64LE: return AudioCodec::PCM_F64LE;
-        case AV_CODEC_ID_AAC:       return AudioCodec::AAC;
-        case AV_CODEC_ID_MP3:       return AudioCodec::MP3;
-        case AV_CODEC_ID_OPUS:      return AudioCodec::Opus;
-        case AV_CODEC_ID_FLAC:      return AudioCodec::FLAC;
-        case AV_CODEC_ID_VORBIS:    return AudioCodec::Vorbis;
-        case AV_CODEC_ID_ALAC:      return AudioCodec::ALAC;
-        default:                    return AudioCodec::None;
-    }
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int size = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (size <= 1) return {};
+    std::wstring out(size - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), size);
+    return out;
 }
 
-// ============================================================
-// Demuxer::Impl
-// ============================================================
+VideoCodec mfVideoSubtypeToCodec(const GUID& subtype) {
+    if (subtype == MFVideoFormat_H264) return VideoCodec::H264;
+    if (subtype == MFVideoFormat_HEVC) return VideoCodec::HEVC;
+    return VideoCodec::None;
+}
+
+AudioCodec mfAudioSubtypeToCodec(const GUID& subtype) {
+    if (subtype == MFAudioFormat_AAC) return AudioCodec::AAC;
+    if (subtype == MFAudioFormat_MP3) return AudioCodec::MP3;
+    if (subtype == MFAudioFormat_ALAC) return AudioCodec::ALAC;
+    if (subtype == MFAudioFormat_PCM) return AudioCodec::PCM_S16LE;
+    return AudioCodec::None;
+}
+
+int parseNalLengthSizeFromCodecConfig(VideoCodec codec, const std::vector<uint8_t>& config) {
+    if (config.empty()) return 4;
+    if (codec == VideoCodec::H264) {
+        if (config.size() >= 5) return (config[4] & 0x03) + 1;
+    }
+    if (codec == VideoCodec::HEVC) {
+        if (config.size() >= 22) return (config[21] & 0x03) + 1;
+    }
+    return 4;
+}
+
+int64_t hnsToPts(LONGLONG hns, const TimeBase& tb) {
+    if (tb.num <= 0 || tb.den <= 0) return 0;
+    const long double sec = static_cast<long double>(hns) / 10000000.0L;
+    return static_cast<int64_t>(sec * tb.den / tb.num);
+}
+
+LONGLONG ptsToHns(int64_t pts, const TimeBase& tb) {
+    if (tb.num <= 0 || tb.den <= 0) return 0;
+    const long double sec = static_cast<long double>(pts) * tb.num / tb.den;
+    return static_cast<LONGLONG>(sec * 10000000.0L);
+}
+
+} // namespace
 
 struct Demuxer::Impl {
-    AVFormatContext* fmtCtx = nullptr;
+    ComPtr<IMFSourceReader> reader;
     StreamInfo cachedInfo;
     int defaultVideoIdx = -1;
     int defaultAudioIdx = -1;
     PbveError lastError = PbveError::None;
+    bool opened = false;
+    std::mutex mutex;
 
-    ~Impl() {
-        if (fmtCtx) avformat_close_input(&fmtCtx);
+    DWORD videoMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    DWORD audioMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+
+    bool initReader(const std::string& path) {
+        if (!ensureMfStarted()) {
+            lastError = PbveError::IoError;
+            return false;
+        }
+        auto wpath = utf8ToWide(path);
+        if (wpath.empty()) {
+            lastError = PbveError::InvalidArgument;
+            return false;
+        }
+
+        ComPtr<IMFAttributes> attrs;
+        MFCreateAttributes(&attrs, 4);
+        if (attrs) {
+            attrs->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+            attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, FALSE);
+        }
+
+        HRESULT hr = MFCreateSourceReaderFromURL(wpath.c_str(), attrs.Get(), &reader);
+        if (FAILED(hr) || !reader) {
+            lastError = PbveError::FileNotFound;
+            return false;
+        }
+        return true;
     }
 
-    bool buildStreamInfo() {
-        cachedInfo = StreamInfo{};
-        cachedInfo.filePath = fmtCtx->url ? fmtCtx->url : "";
-        cachedInfo.formatName = fmtCtx->iformat ? fmtCtx->iformat->name : "";
-        cachedInfo.durationSec = (fmtCtx->duration > 0)
-            ? static_cast<double>(fmtCtx->duration) / AV_TIME_BASE : 0.0;
-        cachedInfo.fileSize = avio_size(fmtCtx->pb);
+    bool buildStreamInfo(const std::string& path) {
+        cachedInfo = {};
+        cachedInfo.filePath = path;
+        cachedInfo.formatName = std::string();
 
-        for (unsigned i = 0; i < fmtCtx->nb_streams; ++i) {
-            AVStream* st = fmtCtx->streams[i];
-            if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                VideoStreamInfo vsi;
-                vsi.streamIndex = static_cast<int>(i);
-                vsi.codec = avCodecIdToVideoCodec(st->codecpar->codec_id);
-                vsi.width  = st->codecpar->width;
-                vsi.height = st->codecpar->height;
-                vsi.timeBase = { st->time_base.num, st->time_base.den };
-                vsi.frameRate = { st->avg_frame_rate.num, st->avg_frame_rate.den };
-                vsi.durationPts = st->duration;
-                vsi.durationSec = (st->duration > 0 && st->time_base.den > 0)
-                    ? static_cast<double>(st->duration) * st->time_base.num / st->time_base.den : 0.0;
-                vsi.bitrate = st->codecpar->bit_rate;
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &var))) {
+            if (var.vt == VT_UI8) {
+                cachedInfo.durationSec = static_cast<double>(var.uhVal.QuadPart) / 10000000.0;
+            }
+        }
+        PropVariantClear(&var);
 
-                // VFR検出: avg_frame_rate と r_frame_rate が大きく違う場合
-                double avgFps = (st->avg_frame_rate.den > 0)
-                    ? (double)st->avg_frame_rate.num / st->avg_frame_rate.den : 0.0;
-                double rFps   = (st->r_frame_rate.den > 0)
-                    ? (double)st->r_frame_rate.num / st->r_frame_rate.den : 0.0;
-                vsi.isVFR = (rFps > 0 && avgFps > 0 && std::abs(rFps - avgFps) / rFps > 0.01);
+        // Video stream
+        {
+            DWORD idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+            ComPtr<IMFMediaType> mt;
+            if (SUCCEEDED(reader->GetNativeMediaType(idx, 0, &mt)) && mt) {
+                GUID major = GUID_NULL, subtype = GUID_NULL;
+                mt->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                mt->GetGUID(MF_MT_SUBTYPE, &subtype);
+                if (major == MFMediaType_Video) {
+                    videoMfStream = idx;
+                    VideoStreamInfo vsi;
+                    vsi.streamIndex = 0;
+                    vsi.codec = mfVideoSubtypeToCodec(subtype);
+                    vsi.codecName = "native";
+                    vsi.timeBase = {1, 10000000};
+                    vsi.durationSec = cachedInfo.durationSec;
+                    vsi.durationPts = secondsToPts(vsi.durationSec, vsi.timeBase);
+                    UINT32 w = 0, h = 0;
+                    MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h);
+                    vsi.width = static_cast<int>(w);
+                    vsi.height = static_cast<int>(h);
+                    UINT32 frNum = 0, frDen = 0;
+                    if (SUCCEEDED(MFGetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, &frNum, &frDen)) && frDen != 0) {
+                        vsi.frameRate = {static_cast<int>(frNum), static_cast<int>(frDen)};
+                    }
+                    UINT32 br = 0;
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_AVG_BITRATE, &br))) vsi.bitrate = br;
 
-                const AVCodecDescriptor* desc = avcodec_descriptor_get(st->codecpar->codec_id);
-                vsi.codecName = desc ? desc->name : "";
+                    UINT32 blobSize = 0;
+                    if (SUCCEEDED(mt->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blobSize)) && blobSize > 0) {
+                        vsi.codecConfig.resize(blobSize);
+                        mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, vsi.codecConfig.data(), blobSize, nullptr);
+                        vsi.nalLengthSize = parseNalLengthSizeFromCodecConfig(vsi.codec, vsi.codecConfig);
+                    }
 
-                cachedInfo.videoStreams.push_back(vsi);
-            } else if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-                AudioStreamInfo asi;
-                asi.streamIndex = static_cast<int>(i);
-                asi.codec = avCodecIdToAudioCodec(st->codecpar->codec_id);
-                asi.sampleRate = st->codecpar->sample_rate;
-                asi.timeBase = { st->time_base.num, st->time_base.den };
-                asi.durationPts = st->duration;
-                asi.durationSec = (st->duration > 0 && st->time_base.den > 0)
-                    ? static_cast<double>(st->duration) * st->time_base.num / st->time_base.den : 0.0;
-                asi.bitrate = st->codecpar->bit_rate;
-
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-                asi.channels = st->codecpar->ch_layout.nb_channels;
-#else
-                asi.channels = st->codecpar->channels;
-                asi.channelLayout = st->codecpar->channel_layout;
-#endif
-
-                const AVCodecDescriptor* desc = avcodec_descriptor_get(st->codecpar->codec_id);
-                asi.codecName = desc ? desc->name : "";
-
-                cachedInfo.audioStreams.push_back(asi);
+                    cachedInfo.videoStreams.push_back(vsi);
+                    cachedInfo.defaultVideoStreamIndex = 0;
+                    defaultVideoIdx = 0;
+                }
             }
         }
 
-        // デフォルトストリーム選択（av_find_best_stream使用）
-        int vIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-        int aIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
-        cachedInfo.defaultVideoStreamIndex = vIdx >= 0 ? vIdx : -1;
-        cachedInfo.defaultAudioStreamIndex = aIdx >= 0 ? aIdx : -1;
-        defaultVideoIdx = cachedInfo.defaultVideoStreamIndex;
-        defaultAudioIdx = cachedInfo.defaultAudioStreamIndex;
+        // Audio stream
+        {
+            DWORD idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+            ComPtr<IMFMediaType> mt;
+            if (SUCCEEDED(reader->GetNativeMediaType(idx, 0, &mt)) && mt) {
+                GUID major = GUID_NULL, subtype = GUID_NULL;
+                mt->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                mt->GetGUID(MF_MT_SUBTYPE, &subtype);
+                if (major == MFMediaType_Audio) {
+                    audioMfStream = idx;
+                    AudioStreamInfo asi;
+                    asi.streamIndex = (defaultVideoIdx >= 0) ? 1 : 0;
+                    asi.codec = mfAudioSubtypeToCodec(subtype);
+                    asi.codecName = "native";
+                    UINT32 sr = 0, ch = 0, br = 0;
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr))) asi.sampleRate = static_cast<int>(sr);
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch))) asi.channels = static_cast<int>(ch);
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &br))) asi.bitrate = static_cast<int64_t>(br) * 8;
+                    asi.timeBase = {1, asi.sampleRate > 0 ? asi.sampleRate : 10000000};
+                    asi.durationSec = cachedInfo.durationSec;
+                    asi.durationPts = secondsToPts(asi.durationSec, asi.timeBase);
+                    cachedInfo.audioStreams.push_back(asi);
+                    cachedInfo.defaultAudioStreamIndex = asi.streamIndex;
+                    defaultAudioIdx = asi.streamIndex;
+                }
+            }
+        }
 
         return true;
     }
-};
 
-// ============================================================
-// Demuxer 実装
-// ============================================================
+    DWORD pbveStreamToMf(int streamIndex) const {
+        if (streamIndex == defaultVideoIdx) return videoMfStream;
+        if (streamIndex == defaultAudioIdx) return audioMfStream;
+        return MF_SOURCE_READER_ANY_STREAM;
+    }
+
+    RawPacket readOne() {
+        RawPacket rp;
+        if (!reader) return rp;
+
+        DWORD actualStream = 0;
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        ComPtr<IMFSample> sample;
+        HRESULT hr = reader->ReadSample(MF_SOURCE_READER_ANY_STREAM, 0, &actualStream, &flags, &ts, &sample);
+        if (FAILED(hr)) {
+            lastError = PbveError::IoError;
+            return {};
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            return {};
+        }
+        if (!sample) {
+            return {};
+        }
+
+        const bool isVideo = (actualStream == videoMfStream);
+        const bool isAudio = (actualStream == audioMfStream);
+        if (!isVideo && !isAudio) {
+            return {};
+        }
+
+        rp.streamIndex = isVideo ? defaultVideoIdx : defaultAudioIdx;
+        rp.timeBase = isVideo
+            ? (cachedInfo.videoStreams.empty() ? TimeBase{1,10000000} : cachedInfo.videoStreams[0].timeBase)
+            : (cachedInfo.audioStreams.empty() ? TimeBase{1,10000000} : cachedInfo.audioStreams[0].timeBase);
+        rp.pts = hnsToPts(ts, rp.timeBase);
+        rp.dts = rp.pts;
+
+        LONGLONG durHns = 0;
+        if (SUCCEEDED(sample->GetSampleDuration(&durHns))) {
+            rp.duration = hnsToPts(durHns, rp.timeBase);
+        }
+
+        DWORD totalLen = 0;
+        if (SUCCEEDED(sample->GetTotalLength(&totalLen)) && totalLen > 0) {
+            ComPtr<IMFMediaBuffer> buf;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE* p = nullptr;
+                DWORD maxLen = 0, curLen = 0;
+                if (SUCCEEDED(buf->Lock(&p, &maxLen, &curLen)) && p) {
+                    rp.data.assign(p, p + curLen);
+                    buf->Unlock();
+                }
+            }
+        }
+
+        UINT32 clean = 0;
+        sample->GetUINT32(MFSampleExtension_CleanPoint, &clean);
+        rp.isKeyFrame = (clean != 0);
+        return rp;
+    }
+};
 
 Demuxer::Demuxer() : m_impl(std::make_unique<Impl>()) {}
 Demuxer::~Demuxer() { close(); }
 
 bool Demuxer::open(const std::string& path) {
-    auto& impl = *m_impl;
-
-    int ret = avformat_open_input(&impl.fmtCtx, path.c_str(), nullptr, nullptr);
-    if (ret < 0) {
-        impl.lastError = PbveError::FileNotFound;
-        return false;
-    }
-
-    // ストリーム情報取得（破損ファイルでも続行を試みる）
-    ret = avformat_find_stream_info(impl.fmtCtx, nullptr);
-    if (ret < 0) {
-        impl.lastError = PbveError::InvalidFormat;
-        avformat_close_input(&impl.fmtCtx);
-        return false;
-    }
-
-    impl.buildStreamInfo();
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    close();
+    if (!m_impl->initReader(path)) return false;
+    if (!m_impl->buildStreamInfo(path)) return false;
+    m_impl->opened = true;
+    m_impl->lastError = PbveError::None;
     return true;
 }
 
 void Demuxer::close() {
-    if (m_impl->fmtCtx) {
-        avformat_close_input(&m_impl->fmtCtx);
-    }
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->reader.Reset();
+    m_impl->cachedInfo = {};
+    m_impl->defaultVideoIdx = -1;
+    m_impl->defaultAudioIdx = -1;
+    m_impl->videoMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    m_impl->audioMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    m_impl->opened = false;
 }
 
-StreamInfo Demuxer::getStreamInfo() const {
-    return m_impl->cachedInfo;
-}
+StreamInfo Demuxer::getStreamInfo() const { return m_impl->cachedInfo; }
 
 RawPacket Demuxer::readNextPacket() {
-    auto& impl = *m_impl;
-    if (!impl.fmtCtx) return {};
-
-    AVPacket* pkt = av_packet_alloc();
-    int ret = av_read_frame(impl.fmtCtx, pkt);
-    if (ret < 0) {
-        av_packet_free(&pkt);
-        if (ret != AVERROR_EOF) impl.lastError = PbveError::IoError;
-        return {};
-    }
-
-    RawPacket rp;
-    rp.streamIndex = pkt->stream_index;
-    rp.pts = pkt->pts;
-    rp.dts = pkt->dts;
-    rp.duration = pkt->duration;
-    rp.isKeyFrame = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-
-    // ストリームのタイムベースを設定
-    if (pkt->stream_index < (int)impl.fmtCtx->nb_streams) {
-        auto* st = impl.fmtCtx->streams[pkt->stream_index];
-        rp.timeBase = { st->time_base.num, st->time_base.den };
-    }
-
-    // データコピー
-    rp.data.assign(pkt->data, pkt->data + pkt->size);
-
-    av_packet_free(&pkt);
-    return rp;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if (!m_impl->opened) return {};
+    return m_impl->readOne();
 }
 
 bool Demuxer::seekToPts(int streamIndex, int64_t pts) {
-    auto& impl = *m_impl;
-    if (!impl.fmtCtx) return false;
-
-    // AVSEEK_FLAG_BACKWARD: 指定PTS以前の最近接キーフレームにシーク
-    int ret = av_seek_frame(impl.fmtCtx, streamIndex, pts, AVSEEK_FLAG_BACKWARD);
-    if (ret < 0) {
-        // ストリームインデックスなし (-1) でも試みる
-        ret = avformat_seek_file(impl.fmtCtx, -1,
-            INT64_MIN, pts, pts, AVSEEK_FLAG_BACKWARD);
-        if (ret < 0) {
-            impl.lastError = PbveError::SeekFailed;
-            return false;
-        }
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if (!m_impl->reader) return false;
+    TimeBase tb{1,10000000};
+    if (streamIndex == m_impl->defaultVideoIdx && !m_impl->cachedInfo.videoStreams.empty()) tb = m_impl->cachedInfo.videoStreams[0].timeBase;
+    if (streamIndex == m_impl->defaultAudioIdx && !m_impl->cachedInfo.audioStreams.empty()) tb = m_impl->cachedInfo.audioStreams[0].timeBase;
+    PROPVARIANT var;
+    PropVariantInit(&var);
+    var.vt = VT_I8;
+    var.hVal.QuadPart = ptsToHns(pts, tb);
+    HRESULT hr = m_impl->reader->SetCurrentPosition(GUID_NULL, var);
+    PropVariantClear(&var);
+    if (FAILED(hr)) {
+        m_impl->lastError = PbveError::SeekFailed;
+        return false;
     }
     return true;
 }
 
 int Demuxer::getDefaultVideoStreamIndex() const { return m_impl->defaultVideoIdx; }
 int Demuxer::getDefaultAudioStreamIndex() const { return m_impl->defaultAudioIdx; }
-AVFormatContext* Demuxer::getFormatContext() const { return m_impl->fmtCtx; }
 PbveError Demuxer::getLastError() const { return m_impl->lastError; }
 
 } // namespace pbve
+
+#else
+
+namespace pbve {
+
+struct Demuxer::Impl {
+    StreamInfo cachedInfo;
+    int defaultVideoIdx = -1;
+    int defaultAudioIdx = -1;
+    PbveError lastError = PbveError::None;
+    bool opened = false;
+};
+
+Demuxer::Demuxer() : m_impl(std::make_unique<Impl>()) {}
+Demuxer::~Demuxer() { close(); }
+
+bool Demuxer::open(const std::string& path) {
+    close();
+    m_impl->cachedInfo.filePath = path;
+    m_impl->opened = true;
+    return true;
+}
+void Demuxer::close() { m_impl->opened = false; m_impl->cachedInfo = {}; }
+StreamInfo Demuxer::getStreamInfo() const { return m_impl->cachedInfo; }
+RawPacket Demuxer::readNextPacket() { return {}; }
+bool Demuxer::seekToPts(int, int64_t) { return m_impl->opened; }
+int Demuxer::getDefaultVideoStreamIndex() const { return m_impl->defaultVideoIdx; }
+int Demuxer::getDefaultAudioStreamIndex() const { return m_impl->defaultAudioIdx; }
+PbveError Demuxer::getLastError() const { return m_impl->lastError; }
+
+} // namespace pbve
+
+#endif

@@ -1,0 +1,1321 @@
+#include "providers/ProviderFactory.h"
+
+#if defined(__APPLE__)
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <AudioToolbox/AudioToolbox.h>  // AudioConverter (AAC エンコード/デコード)
+
+#include <arpa/inet.h>   // htonl
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace pbve {
+
+namespace {
+
+// ============================================================
+// 共通ユーティリティ
+// ============================================================
+
+struct DecodedPixelBuffer {
+    CVPixelBufferRef pixelBuffer = nullptr;
+    int64_t pts = 0;
+};
+
+struct OwnedPlanes {
+    std::vector<std::vector<uint8_t>> planes;
+};
+
+/// データが Annex-B 形式か判定する
+static bool isAnnexB(const std::vector<uint8_t>& data) {
+    if (data.size() < 4) return false;
+    for (size_t i = 0; i + 3 < data.size() && i < 16; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) return true;
+        if (i + 4 < data.size() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) return true;
+    }
+    return false;
+}
+
+/// length-prefix をバッファに追記する（ビッグエンディアン）
+static void appendLength(std::vector<uint8_t>& out, uint32_t len, int n) {
+    for (int i = n - 1; i >= 0; --i) {
+        out.push_back(static_cast<uint8_t>((len >> (8 * i)) & 0xFF));
+    }
+}
+
+/// Annex-B 形式を length-prefixed 形式に変換する
+static std::vector<uint8_t> annexBToLengthPrefixed(const std::vector<uint8_t>& in, int nalLengthSize) {
+    std::vector<uint8_t> out;
+    if (nalLengthSize <= 0) nalLengthSize = 4;
+
+    auto findStart = [&in](size_t from) -> size_t {
+        for (size_t i = from; i + 3 < in.size(); ++i) {
+            if (in[i] == 0 && in[i + 1] == 0 && in[i + 2] == 1) return i;
+            if (i + 4 < in.size() && in[i] == 0 && in[i + 1] == 0 && in[i + 2] == 0 && in[i + 3] == 1) return i;
+        }
+        return in.size();
+    };
+    auto skipStart = [&in](size_t pos) -> size_t {
+        if (pos + 3 < in.size() && in[pos] == 0 && in[pos + 1] == 0 && in[pos + 2] == 1) return pos + 3;
+        if (pos + 4 < in.size() && in[pos] == 0 && in[pos + 1] == 0 && in[pos + 2] == 0 && in[pos + 3] == 1) return pos + 4;
+        return pos;
+    };
+
+    size_t pos = findStart(0);
+    while (pos < in.size()) {
+        size_t nalBegin = skipStart(pos);
+        size_t next = findStart(nalBegin);
+        size_t nalEnd = (next == in.size()) ? in.size() : next;
+        while (nalEnd > nalBegin && in[nalEnd - 1] == 0) --nalEnd;
+        if (nalEnd > nalBegin) {
+            const uint32_t len = static_cast<uint32_t>(nalEnd - nalBegin);
+            appendLength(out, len, nalLengthSize);
+            out.insert(out.end(), in.begin() + nalBegin, in.begin() + nalEnd);
+        }
+        pos = next;
+    }
+    return out;
+}
+
+/// codecConfig (length-prefixed) から CMVideoFormatDescriptionRef を構築する
+static bool buildVideoFormatDescriptionFromCodecConfig(
+    VideoCodec codec,
+    const std::vector<uint8_t>& codecConfig,
+    int nalLengthSize,
+    CMVideoFormatDescriptionRef* outDesc)
+{
+    if (!outDesc || codecConfig.empty()) return false;
+    if (nalLengthSize <= 0) nalLengthSize = 4;
+
+    std::vector<std::vector<uint8_t>> sets;
+    for (size_t i = 0; i + static_cast<size_t>(nalLengthSize) <= codecConfig.size();) {
+        uint32_t len = 0;
+        for (int b = 0; b < nalLengthSize; ++b) {
+            len = (len << 8) | codecConfig[i + b];
+        }
+        i += nalLengthSize;
+        if (i + len > codecConfig.size()) break;
+        sets.emplace_back(codecConfig.begin() + i, codecConfig.begin() + i + len);
+        i += len;
+    }
+    if (sets.empty()) return false;
+
+    std::vector<const uint8_t*> ptrs;
+    std::vector<size_t> sizes;
+    ptrs.reserve(sets.size());
+    sizes.reserve(sets.size());
+    for (const auto& s : sets) {
+        ptrs.push_back(s.data());
+        sizes.push_back(s.size());
+    }
+
+    if (codec == VideoCodec::H264) {
+        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                   kCFAllocatorDefault,
+                   static_cast<int>(ptrs.size()),
+                   ptrs.data(),
+                   sizes.data(),
+                   nalLengthSize,
+                   outDesc) == noErr;
+    }
+    if (codec == VideoCodec::HEVC) {
+#if defined(__MAC_10_13)
+        return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                   kCFAllocatorDefault,
+                   static_cast<int>(ptrs.size()),
+                   ptrs.data(),
+                   sizes.data(),
+                   nalLengthSize,
+                   nullptr,
+                   outDesc) == noErr;
+#endif
+    }
+    return false;
+}
+
+// ============================================================
+// MacVideoToolboxDecoderProvider（動画デコード）
+// ============================================================
+
+class MacVideoToolboxDecoderProvider final : public INativeVideoDecoder {
+public:
+    ~MacVideoToolboxDecoderProvider() override { close(); }
+
+    bool init(const VideoStreamInfo& streamInfo, HwAccelManager*, const std::vector<HwAccelType>&) override {
+        OSType codecType = 0;
+        switch (streamInfo.codec) {
+            case VideoCodec::H264: codecType = kCMVideoCodecType_H264; break;
+            case VideoCodec::HEVC: codecType = kCMVideoCodecType_HEVC; break;
+            case VideoCodec::ProRes:
+                // VideoToolbox は全 ProRes プロファイルを自動判別してデコードする
+                // avcC/hvcC 形式でないため buildVideoFormatDescriptionFromCodecConfig は使えない
+                // kCMVideoCodecType_AppleProRes422 で初期化し、実際のプロファイルは VideoToolbox が判断する
+                codecType = kCMVideoCodecType_AppleProRes422;
+                break;
+            default:
+                lastError_ = PbveError::CodecNotFound;
+                return false;
+        }
+
+        streamTimeBase_ = streamInfo.timeBase;
+        videoCodec_ = streamInfo.codec;
+        nalLengthSize_ = streamInfo.nalLengthSize > 0 ? streamInfo.nalLengthSize : 4;
+
+        const int width = streamInfo.width > 0 ? streamInfo.width : 16;
+        const int height = streamInfo.height > 0 ? streamInfo.height : 16;
+
+        OSStatus status = noErr;
+        if (!buildVideoFormatDescriptionFromCodecConfig(streamInfo.codec, streamInfo.codecConfig, nalLengthSize_, &formatDesc_)) {
+            status = CMVideoFormatDescriptionCreate(
+                kCFAllocatorDefault,
+                codecType,
+                width,
+                height,
+                nullptr,
+                &formatDesc_);
+        }
+        if (status != noErr) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        // 出力ピクセルフォーマットを NV12 に指定する
+        CFMutableDictionaryRef destinationAttrs = CFDictionaryCreateMutable(
+            kCFAllocatorDefault,
+            2,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        if (!destinationAttrs) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        SInt32 pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        CFNumberRef pixelFormatNum = CFNumberCreate(
+            kCFAllocatorDefault,
+            kCFNumberSInt32Type,
+            &pixelFormat);
+        if (pixelFormatNum) {
+            CFDictionarySetValue(destinationAttrs, kCVPixelBufferPixelFormatTypeKey, pixelFormatNum);
+            CFRelease(pixelFormatNum);
+        }
+
+        VTDecompressionOutputCallbackRecord cb{};
+        cb.decompressionOutputCallback = &MacVideoToolboxDecoderProvider::decompressionCallback;
+        cb.decompressionOutputRefCon = this;
+
+        status = VTDecompressionSessionCreate(
+            kCFAllocatorDefault,
+            formatDesc_,
+            nullptr,
+            destinationAttrs,
+            &cb,
+            &session_);
+
+        CFRelease(destinationAttrs);
+
+        if (status != noErr) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        activeHwAccel_ = HwAccelType::VideoToolbox;
+        decoderName_ = "videotoolbox_direct";
+        return true;
+    }
+
+    void flush() override {
+        if (!session_) return;
+
+        VTDecompressionSessionWaitForAsynchronousFrames(session_);
+        VTDecompressionSessionFinishDelayedFrames(session_);
+
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        for (auto& item : decodedQueue_) {
+            if (item.pixelBuffer) {
+                CFRelease(item.pixelBuffer);
+                item.pixelBuffer = nullptr;
+            }
+        }
+        decodedQueue_.clear();
+    }
+
+    VideoFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
+        if (!session_ || !formatDesc_ || packet.data.empty()) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        const std::vector<uint8_t> normalized = isAnnexB(packet.data)
+            ? annexBToLengthPrefixed(packet.data, nalLengthSize_)
+            : packet.data;
+        if (normalized.empty()) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        CMBlockBufferRef block = nullptr;
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault,
+            nullptr,
+            normalized.size(),
+            kCFAllocatorDefault,
+            nullptr,
+            0,
+            normalized.size(),
+            0,
+            &block);
+        if (status != noErr || !block) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        status = CMBlockBufferReplaceDataBytes(normalized.data(), block, 0, normalized.size());
+        if (status != noErr) {
+            CFRelease(block);
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        const size_t sampleSize = normalized.size();
+
+        const CMTime pts = CMTimeMake(
+            packet.pts * static_cast<int64_t>(streamTimeBase_.num),
+            streamTimeBase_.den > 0 ? streamTimeBase_.den : 1);
+        CMTime duration = kCMTimeInvalid;
+        if (packet.duration > 0) {
+            duration = CMTimeMake(
+                packet.duration * static_cast<int64_t>(streamTimeBase_.num),
+                streamTimeBase_.den > 0 ? streamTimeBase_.den : 1);
+        }
+
+        CMSampleTimingInfo timingInfo{};
+        timingInfo.presentationTimeStamp = pts;
+        timingInfo.duration = duration;
+        timingInfo.decodeTimeStamp = kCMTimeInvalid;
+
+        CMSampleBufferRef sample = nullptr;
+        status = CMSampleBufferCreateReady(
+            kCFAllocatorDefault,
+            block,
+            formatDesc_,
+            1,
+            1,
+            &timingInfo,
+            1,
+            &sampleSize,
+            &sample);
+
+        CFRelease(block);
+
+        if (status != noErr || !sample) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        auto* sourcePts = new int64_t(packet.pts);
+        VTDecodeInfoFlags infoFlags = 0;
+        status = VTDecompressionSessionDecodeFrame(
+            session_,
+            sample,
+            kVTDecodeFrame_EnableAsynchronousDecompression,
+            sourcePts,
+            &infoFlags);
+
+        CFRelease(sample);
+
+        if (status != noErr) {
+            delete sourcePts;
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        VTDecompressionSessionWaitForAsynchronousFrames(session_);
+
+        auto frame = popDecodedFrame();
+        if (!frame.isValid()) {
+            lastError_ = PbveError::DecodeFailed;
+        }
+        return frame;
+    }
+
+    VideoFrame drain() override {
+        if (!session_) return {};
+
+        VTDecompressionSessionFinishDelayedFrames(session_);
+        VTDecompressionSessionWaitForAsynchronousFrames(session_);
+        return popDecodedFrame();
+    }
+
+    HwAccelType getActiveHwAccel() const override { return activeHwAccel_; }
+    std::string getDecoderName() const override { return decoderName_; }
+    PbveError getLastError() const override { return lastError_; }
+
+    void close() override {
+        flush();
+
+        if (session_) {
+            VTDecompressionSessionInvalidate(session_);
+            CFRelease(session_);
+            session_ = nullptr;
+        }
+        if (formatDesc_) {
+            CFRelease(formatDesc_);
+            formatDesc_ = nullptr;
+        }
+
+        activeHwAccel_ = HwAccelType::None;
+    }
+
+private:
+    /// VTDecompressionSession の非同期デコードコールバック
+    static void decompressionCallback(
+        void* decompressionOutputRefCon,
+        void* sourceFrameRefCon,
+        OSStatus status,
+        VTDecodeInfoFlags,
+        CVImageBufferRef imageBuffer,
+        CMTime,
+        CMTime) {
+        auto* self = static_cast<MacVideoToolboxDecoderProvider*>(decompressionOutputRefCon);
+
+        std::unique_ptr<int64_t> ptsHolder(static_cast<int64_t*>(sourceFrameRefCon));
+        if (!self || status != noErr || !imageBuffer) {
+            return;
+        }
+
+        auto pb = reinterpret_cast<CVPixelBufferRef>(imageBuffer);
+        CFRetain(pb);
+
+        DecodedPixelBuffer item;
+        item.pixelBuffer = pb;
+        item.pts = ptsHolder ? *ptsHolder : 0;
+
+        std::lock_guard<std::mutex> lock(self->queueMutex_);
+        self->decodedQueue_.push_back(item);
+    }
+
+    /// デコード済みキューから VideoFrame を取り出す
+    VideoFrame popDecodedFrame() {
+        DecodedPixelBuffer item;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (decodedQueue_.empty()) {
+                return {};
+            }
+            item = decodedQueue_.front();
+            decodedQueue_.pop_front();
+        }
+
+        if (!item.pixelBuffer) return {};
+
+        const size_t planeCount = CVPixelBufferGetPlaneCount(item.pixelBuffer);
+        CVPixelBufferLockBaseAddress(item.pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+        auto owner = std::make_shared<OwnedPlanes>();
+        VideoFrame out;
+        out.pts = item.pts;
+        out.timeBase = streamTimeBase_;
+        out.width = static_cast<int>(CVPixelBufferGetWidth(item.pixelBuffer));
+        out.height = static_cast<int>(CVPixelBufferGetHeight(item.pixelBuffer));
+
+        if (planeCount >= 2) {
+            // NV12 (Semi-planar YUV 4:2:0)
+            out.format = PixelFormat::NV12;
+            owner->planes.resize(2);
+
+            const uint8_t* yBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(item.pixelBuffer, 0));
+            const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(item.pixelBuffer, 0);
+            const size_t yHeight = CVPixelBufferGetHeightOfPlane(item.pixelBuffer, 0);
+            owner->planes[0].assign(yBase, yBase + yStride * yHeight);
+
+            const uint8_t* uvBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(item.pixelBuffer, 1));
+            const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(item.pixelBuffer, 1);
+            const size_t uvHeight = CVPixelBufferGetHeightOfPlane(item.pixelBuffer, 1);
+            owner->planes[1].assign(uvBase, uvBase + uvStride * uvHeight);
+
+            out.data = {owner->planes[0].data(), owner->planes[1].data()};
+            out.linesize = {static_cast<int>(yStride), static_cast<int>(uvStride)};
+        } else {
+            // BGRA (インターリーブ)
+            out.format = PixelFormat::BGRA;
+            owner->planes.resize(1);
+
+            const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(item.pixelBuffer));
+            const size_t stride = CVPixelBufferGetBytesPerRow(item.pixelBuffer);
+            const size_t height = CVPixelBufferGetHeight(item.pixelBuffer);
+            owner->planes[0].assign(base, base + stride * height);
+
+            out.data = {owner->planes[0].data()};
+            out.linesize = {static_cast<int>(stride)};
+        }
+
+        CVPixelBufferUnlockBaseAddress(item.pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        CFRelease(item.pixelBuffer);
+
+        out.hwFrameRef = owner;
+        return out;
+    }
+
+    VTDecompressionSessionRef session_ = nullptr;
+    CMVideoFormatDescriptionRef formatDesc_ = nullptr;
+    HwAccelType activeHwAccel_ = HwAccelType::None;
+    std::string decoderName_;
+    PbveError lastError_ = PbveError::None;
+    TimeBase streamTimeBase_;
+    VideoCodec videoCodec_ = VideoCodec::None;
+    int nalLengthSize_ = 4;
+
+    std::mutex queueMutex_;
+    std::deque<DecodedPixelBuffer> decodedQueue_;
+};
+
+// ============================================================
+// MacVideoToolboxEncoderProvider（動画エンコード）
+// ============================================================
+
+class MacVideoToolboxEncoderProvider final : public INativeVideoEncoder {
+public:
+    ~MacVideoToolboxEncoderProvider() override { close(); }
+
+    bool init(const VideoEncodeSettings& settings,
+              HwAccelManager*) override {
+        OSType codecType = 0;
+        switch (settings.codec) {
+            case VideoCodec::H264: codecType = kCMVideoCodecType_H264; break;
+            case VideoCodec::HEVC: codecType = kCMVideoCodecType_HEVC; break;
+            case VideoCodec::ProRes: {
+                // ProResProfile に応じたコーデックタイプを選択する
+                // Apple Silicon では VideoToolbox が内部的にハードウェアを使用する
+                switch (settings.proResProfile) {
+                    case ProResProfile::Proxy:
+                        codecType = kCMVideoCodecType_AppleProRes422Proxy;
+                        break;
+                    case ProResProfile::LT:
+                        codecType = kCMVideoCodecType_AppleProRes422LT;
+                        break;
+                    case ProResProfile::Standard:
+                        codecType = kCMVideoCodecType_AppleProRes422;
+                        break;
+                    case ProResProfile::HQ:
+                        codecType = kCMVideoCodecType_AppleProRes422HQ;
+                        break;
+                    case ProResProfile::XQ:  // XQ と _4444 は同値（enum value = 4）
+                    // ProRes 4444 / 4444 XQ
+                        codecType = kCMVideoCodecType_AppleProRes4444;
+                        break;
+                    default:
+                        // デフォルトは Standard (422) を使用する
+                        codecType = kCMVideoCodecType_AppleProRes422;
+                        break;
+                }
+                break;
+            }
+            default:
+                lastError_ = PbveError::CodecNotFound;
+                return false;
+        }
+
+        videoCodec_ = settings.codec;
+
+        const int width = settings.width > 0 ? settings.width : 16;
+        const int height = settings.height > 0 ? settings.height : 16;
+
+        OSStatus status = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            codecType,
+            nullptr,
+            nullptr,
+            nullptr,
+            &MacVideoToolboxEncoderProvider::compressionCallback,
+            this,
+            &session_);
+
+        if (status != noErr) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        width_ = width;
+        height_ = height;
+        streamTimeBase_ = (settings.frameRate.num > 0 && settings.frameRate.den > 0)
+            ? TimeBase{settings.frameRate.den, settings.frameRate.num}
+            : TimeBase{1, 10000000};
+
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+
+        // ProRes は CRF/ビットレート指定ではなく品質ベースのコーデックのため
+        // ビットレート設定をスキップする（VideoToolbox が自動で最適な品質を選択する）
+        if (settings.bitrate > 0 && settings.codec != VideoCodec::ProRes) {
+            CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &settings.bitrate);
+            if (br) {
+                VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, br);
+                CFRelease(br);
+            }
+        }
+        VTCompressionSessionPrepareToEncodeFrames(session_);
+
+        activeHwAccel_ = HwAccelType::VideoToolbox;
+        encoderName_ = "videotoolbox_direct";
+        return true;
+    }
+
+    EncodedPacket encode(const VideoFrame& frame) override {
+        if (!session_ || !frame.isValid()) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+
+        CVPixelBufferRef pb = createPixelBufferFromFrame(frame);
+        if (!pb) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+
+        const int64_t hns = static_cast<int64_t>(frame.presentationTimeSec() * 10000000.0);
+        auto* sourcePts = new int64_t(frame.pts);
+        VTEncodeInfoFlags flags = 0;
+        const CMTime pts = CMTimeMake(hns, 10000000);
+        const OSStatus status = VTCompressionSessionEncodeFrame(
+            session_,
+            pb,
+            pts,
+            kCMTimeInvalid,
+            nullptr,
+            sourcePts,
+            &flags);
+        CFRelease(pb);
+
+        if (status != noErr) {
+            delete sourcePts;
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+
+        VTCompressionSessionCompleteFrames(session_, pts);
+        return popEncodedPacket();
+    }
+
+    EncodedPacket drain() override {
+        if (session_) {
+            VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
+        }
+        return popEncodedPacket();
+    }
+
+    HwAccelType getActiveHwAccel() const override { return activeHwAccel_; }
+    std::string getEncoderName() const override { return encoderName_; }
+    PbveError getLastError() const override { return lastError_; }
+
+    void close() override {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            encodedQueue_.clear();
+        }
+        if (session_) {
+            VTCompressionSessionInvalidate(session_);
+            CFRelease(session_);
+            session_ = nullptr;
+        }
+        activeHwAccel_ = HwAccelType::None;
+    }
+
+private:
+    /// VTCompressionSession のエンコード完了コールバック
+    static void compressionCallback(
+        void* outputCallbackRefCon,
+        void* sourceFrameRefCon,
+        OSStatus status,
+        VTEncodeInfoFlags,
+        CMSampleBufferRef sampleBuffer)
+    {
+        auto* self = static_cast<MacVideoToolboxEncoderProvider*>(outputCallbackRefCon);
+        std::unique_ptr<int64_t> inputPts(static_cast<int64_t*>(sourceFrameRefCon));
+        if (!self || status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
+            return;
+        }
+
+        EncodedPacket pkt;
+        pkt.streamIndex = self->streamIndex_;
+        pkt.timeBase = self->streamTimeBase_;
+        pkt.pts = inputPts ? *inputPts : 0;
+        pkt.dts = pkt.pts;
+
+        // エンコードパケットのメタデータをセット
+        pkt.kind = EncodedMediaKind::Video;
+        pkt.videoCodec = self->videoCodec_;
+        pkt.width = self->width_;
+        pkt.height = self->height_;
+
+        CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
+        if (CMTIME_IS_NUMERIC(dur)) {
+            pkt.duration = secondsToPts(CMTimeGetSeconds(dur), pkt.timeBase);
+        }
+
+        // キーフレーム判定
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        bool notSync = false;
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            if (dict) {
+                CFBooleanRef b = (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+                notSync = (b == kCFBooleanTrue);
+            }
+        }
+        pkt.isKeyFrame = !notSync;
+
+        // キーフレームの場合、CMFormatDescription から SPS/PPS を抽出して codecConfig にセットする
+        if (pkt.isKeyFrame) {
+            CMVideoFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
+            if (fmtDesc) {
+                if (self->videoCodec_ == VideoCodec::H264) {
+                    // H.264 の場合、全パラメータセット（SPS/PPS）を length-prefixed 形式で格納する
+                    size_t paramCount = 0;
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        fmtDesc, 0, nullptr, nullptr, &paramCount, nullptr);
+                    for (size_t i = 0; i < paramCount; ++i) {
+                        const uint8_t* paramData = nullptr;
+                        size_t paramSize = 0;
+                        int nalLen = 4;
+                        OSStatus paramStatus =
+                            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                                fmtDesc, i, &paramData, &paramSize, nullptr, &nalLen);
+                        if (paramStatus == noErr && paramData && paramSize > 0) {
+                            // ビッグエンディアンの length-prefix を付けて追記する
+                            uint32_t len = htonl(static_cast<uint32_t>(paramSize));
+                            const uint8_t* lenBytes = reinterpret_cast<const uint8_t*>(&len);
+                            pkt.codecConfig.insert(pkt.codecConfig.end(), lenBytes, lenBytes + 4);
+                            pkt.codecConfig.insert(pkt.codecConfig.end(), paramData, paramData + paramSize);
+                        }
+                    }
+                } else if (self->videoCodec_ == VideoCodec::HEVC) {
+#if defined(__MAC_10_13)
+                    // HEVC の場合、VPS/SPS/PPS を length-prefixed 形式で格納する
+                    size_t paramCount = 0;
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        fmtDesc, 0, nullptr, nullptr, &paramCount, nullptr);
+                    for (size_t i = 0; i < paramCount; ++i) {
+                        const uint8_t* paramData = nullptr;
+                        size_t paramSize = 0;
+                        int nalLen = 4;
+                        OSStatus paramStatus =
+                            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                                fmtDesc, i, &paramData, &paramSize, nullptr, &nalLen);
+                        if (paramStatus == noErr && paramData && paramSize > 0) {
+                            uint32_t len = htonl(static_cast<uint32_t>(paramSize));
+                            const uint8_t* lenBytes = reinterpret_cast<const uint8_t*>(&len);
+                            pkt.codecConfig.insert(pkt.codecConfig.end(), lenBytes, lenBytes + 4);
+                            pkt.codecConfig.insert(pkt.codecConfig.end(), paramData, paramData + paramSize);
+                        }
+                    }
+#endif
+                }
+            }
+        }
+
+        CFRetain(sampleBuffer);
+        pkt.nativeSampleRef.reset(
+            sampleBuffer,
+            [](void* p) {
+                if (p) CFRelease(static_cast<CMSampleBufferRef>(p));
+            });
+
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+        if (!block) return;
+        const size_t len = static_cast<size_t>(CMBlockBufferGetDataLength(block));
+        pkt.data.resize(len);
+        if (len > 0) {
+            CMBlockBufferCopyDataBytes(block, 0, len, pkt.data.data());
+        }
+
+        std::lock_guard<std::mutex> lock(self->queueMutex_);
+        self->encodedQueue_.push_back(std::move(pkt));
+    }
+
+    /// VideoFrame から CVPixelBuffer を生成する
+    CVPixelBufferRef createPixelBufferFromFrame(const VideoFrame& frame) {
+        OSType pixelType = 0;
+        if (frame.format == PixelFormat::NV12) pixelType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        else if (frame.format == PixelFormat::BGRA || frame.format == PixelFormat::RGBA) pixelType = kCVPixelFormatType_32BGRA;
+        else return nullptr;
+
+        CVPixelBufferRef pb = nullptr;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, frame.width, frame.height, pixelType, nullptr, &pb) != kCVReturnSuccess || !pb) {
+            return nullptr;
+        }
+        CVPixelBufferLockBaseAddress(pb, 0);
+
+        if (pixelType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+            if (frame.data.size() < 2 || !frame.data[0] || !frame.data[1]) {
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+                CFRelease(pb);
+                return nullptr;
+            }
+            uint8_t* yDst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+            uint8_t* uvDst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+            const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            for (int r = 0; r < frame.height; ++r) {
+                std::memcpy(yDst + r * yStride, frame.data[0] + r * frame.linesize[0], static_cast<size_t>(frame.width));
+            }
+            for (int r = 0; r < frame.height / 2; ++r) {
+                std::memcpy(uvDst + r * uvStride, frame.data[1] + r * frame.linesize[1], static_cast<size_t>(frame.width));
+            }
+        } else {
+            if (frame.data.empty() || !frame.data[0]) {
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+                CFRelease(pb);
+                return nullptr;
+            }
+            uint8_t* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+            const size_t dstStride = CVPixelBufferGetBytesPerRow(pb);
+            for (int r = 0; r < frame.height; ++r) {
+                const uint8_t* src = frame.data[0] + r * frame.linesize[0];
+                uint8_t* row = dst + r * dstStride;
+                if (frame.format == PixelFormat::BGRA) {
+                    std::memcpy(row, src, static_cast<size_t>(frame.width) * 4);
+                } else {
+                    // RGBA → BGRA 変換
+                    for (int x = 0; x < frame.width; ++x) {
+                        row[x * 4 + 0] = src[x * 4 + 2];
+                        row[x * 4 + 1] = src[x * 4 + 1];
+                        row[x * 4 + 2] = src[x * 4 + 0];
+                        row[x * 4 + 3] = src[x * 4 + 3];
+                    }
+                }
+            }
+        }
+
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        return pb;
+    }
+
+    EncodedPacket popEncodedPacket() {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (encodedQueue_.empty()) return {};
+        EncodedPacket pkt = std::move(encodedQueue_.front());
+        encodedQueue_.pop_front();
+        return pkt;
+    }
+
+    VTCompressionSessionRef session_ = nullptr;
+    HwAccelType activeHwAccel_ = HwAccelType::None;
+    std::string encoderName_;
+    PbveError lastError_ = PbveError::None;
+    VideoCodec videoCodec_ = VideoCodec::None;
+    int width_ = 0;
+    int height_ = 0;
+    int streamIndex_ = 0;
+    TimeBase streamTimeBase_{1, 10000000};
+    std::mutex queueMutex_;
+    std::deque<EncodedPacket> encodedQueue_;
+};
+
+// ============================================================
+// MacAudioDecoderProvider（AAC → PCM デコード）
+// AudioConverter を使って AAC パケットを PCM (S16) に変換する
+// ============================================================
+
+/// AudioConverter の InputDataProc コールバック用コンテキスト
+struct AudioDecoderInputContext {
+    const uint8_t* data = nullptr;   ///< 現在デコード中の AAC パケットデータ
+    UInt32 dataSize = 0;             ///< データサイズ [bytes]
+    bool consumed = false;           ///< データを消費済みか
+    AudioStreamPacketDescription packetDesc{};  ///< パケット記述子
+};
+
+class MacAudioDecoderProvider final : public INativeAudioDecoder {
+public:
+    ~MacAudioDecoderProvider() override { close(); }
+
+    bool init(const AudioStreamInfo& streamInfo) override {
+        // サポートするコーデックは AAC のみ
+        if (streamInfo.codec != AudioCodec::AAC) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        sampleRate_ = streamInfo.sampleRate > 0 ? streamInfo.sampleRate : 44100;
+        channels_ = streamInfo.channels > 0 ? streamInfo.channels : 2;
+
+        // 入力フォーマット: AAC (MPEG-4)
+        AudioStreamBasicDescription inputFormat{};
+        inputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
+        inputFormat.mFormatID = kAudioFormatMPEG4AAC;
+        inputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
+
+        // 出力フォーマット: PCM S16 インターリーブ
+        AudioStreamBasicDescription outputFormat{};
+        outputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
+        outputFormat.mFormatID = kAudioFormatLinearPCM;
+        outputFormat.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        outputFormat.mBitsPerChannel = 16;
+        outputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
+        outputFormat.mFramesPerPacket = 1;
+        outputFormat.mBytesPerFrame = static_cast<UInt32>(channels_ * 2);
+        outputFormat.mBytesPerPacket = outputFormat.mBytesPerFrame;
+
+        OSStatus status = AudioConverterNew(&inputFormat, &outputFormat, &converter_);
+        if (status != noErr) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        timeBase_ = streamInfo.timeBase;
+        decoderName_ = "audiotoolbox_aac_decode";
+        return true;
+    }
+
+    void flush() override {
+        // AudioConverter はステートレスなのでリセット不要
+    }
+
+    AudioFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
+        if (!converter_ || packet.data.empty()) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        // 入力コンテキストを設定する
+        AudioDecoderInputContext ctx{};
+        ctx.data = packet.data.data();
+        ctx.dataSize = static_cast<UInt32>(packet.data.size());
+        ctx.consumed = false;
+        ctx.packetDesc.mStartOffset = 0;
+        ctx.packetDesc.mVariableFramesInPacket = 0;
+        ctx.packetDesc.mDataByteSize = ctx.dataSize;
+
+        // AAC フレームサイズは 1024 samples
+        const UInt32 framesPerPacket = 1024;
+        const UInt32 bytesPerFrame = static_cast<UInt32>(channels_ * 2);  // S16
+        const UInt32 outputBufferSize = framesPerPacket * bytesPerFrame;
+
+        std::vector<uint8_t> outputBuffer(outputBufferSize);
+
+        AudioBufferList outputAbl{};
+        outputAbl.mNumberBuffers = 1;
+        outputAbl.mBuffers[0].mNumberChannels = static_cast<UInt32>(channels_);
+        outputAbl.mBuffers[0].mDataByteSize = outputBufferSize;
+        outputAbl.mBuffers[0].mData = outputBuffer.data();
+
+        UInt32 ioOutputDataPacketSize = framesPerPacket;
+
+        OSStatus status = AudioConverterFillComplexBuffer(
+            converter_,
+            audioDecoderInputDataProc,
+            &ctx,
+            &ioOutputDataPacketSize,
+            &outputAbl,
+            nullptr);
+
+        // kAudioCodecProduceOutputPacketNeedsMoreInputData は正常終了扱い
+        if (status != noErr && status != static_cast<OSStatus>(kAudioCodecProduceOutputPacketNeedsMoreInputData)) {
+            lastError_ = PbveError::DecodeFailed;
+            return {};
+        }
+
+        if (ioOutputDataPacketSize == 0) {
+            return {};
+        }
+
+        // AudioFrame に格納する
+        AudioFrame frame;
+        frame.pts = packet.pts;
+        frame.timeBase = timeBase_;
+        frame.sampleRate = sampleRate_;
+        frame.channels = channels_;
+        frame.numSamples = static_cast<int>(ioOutputDataPacketSize);
+        frame.format = SampleFormat::S16;
+
+        const size_t actualSize = ioOutputDataPacketSize * bytesPerFrame;
+        frame.data.resize(1);
+        frame.data[0].assign(outputBuffer.data(), outputBuffer.data() + actualSize);
+
+        return frame;
+    }
+
+    AudioFrame drain() override {
+        return {};
+    }
+
+    std::string getDecoderName() const override { return decoderName_; }
+    PbveError getLastError() const override { return lastError_; }
+
+    void close() override {
+        if (converter_) {
+            AudioConverterDispose(converter_);
+            converter_ = nullptr;
+        }
+    }
+
+private:
+    /// AudioConverter の入力データプロシージャ
+    /// AudioConverter が入力データを要求するたびに呼ばれる
+    static OSStatus audioDecoderInputDataProc(
+        AudioConverterRef,
+        UInt32* ioNumberDataPackets,
+        AudioBufferList* ioData,
+        AudioStreamPacketDescription** outDataPacketDescription,
+        void* inUserData)
+    {
+        auto* ctx = static_cast<AudioDecoderInputContext*>(inUserData);
+        if (!ctx || ctx->consumed || ctx->dataSize == 0) {
+            // データなし: 0 パケットを返してコンバータに終了を通知する
+            *ioNumberDataPackets = 0;
+            ioData->mBuffers[0].mDataByteSize = 0;
+            ioData->mBuffers[0].mData = nullptr;
+            return static_cast<OSStatus>(kAudioCodecProduceOutputPacketNeedsMoreInputData);
+        }
+
+        // 1 パケット分のデータを渡す
+        *ioNumberDataPackets = 1;
+        ioData->mBuffers[0].mDataByteSize = ctx->dataSize;
+        ioData->mBuffers[0].mData = const_cast<uint8_t*>(ctx->data);
+
+        if (outDataPacketDescription) {
+            *outDataPacketDescription = &ctx->packetDesc;
+        }
+
+        ctx->consumed = true;
+        return noErr;
+    }
+
+    AudioConverterRef converter_ = nullptr;
+    PbveError lastError_ = PbveError::None;
+    std::string decoderName_;
+    TimeBase timeBase_;
+    int sampleRate_ = 0;
+    int channels_ = 0;
+};
+
+// ============================================================
+// MacAudioEncoderProvider（PCM → AAC エンコード）
+// AudioConverter を使って PCM サンプルを AAC パケットに変換する
+// ============================================================
+
+/// AudioConverter の InputDataProc コールバック用コンテキスト
+struct AudioEncoderInputContext {
+    const uint8_t* data = nullptr;   ///< 現在エンコード中の PCM サンプルデータ
+    UInt32 dataSize = 0;             ///< データサイズ [bytes]
+    UInt32 bytesPerFrame = 0;        ///< 1 フレームのバイト数
+    bool consumed = false;           ///< データを消費済みか
+};
+
+class MacAudioEncoderProvider final : public INativeAudioEncoder {
+public:
+    ~MacAudioEncoderProvider() override { close(); }
+
+    bool init(const AudioEncodeSettings& settings) override {
+        // AAC エンコードのみサポート
+        if (settings.codec != AudioCodec::AAC) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        sampleRate_ = settings.sampleRate > 0 ? settings.sampleRate : 44100;
+        channels_ = settings.channels > 0 ? settings.channels : 2;
+        bitrate_ = settings.bitrate > 0 ? settings.bitrate : 128000;
+
+        // 入力フォーマット: PCM S16 インターリーブ
+        AudioStreamBasicDescription inputFormat{};
+        inputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
+        inputFormat.mFormatID = kAudioFormatLinearPCM;
+        inputFormat.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        inputFormat.mBitsPerChannel = 16;
+        inputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
+        inputFormat.mFramesPerPacket = 1;
+        inputFormat.mBytesPerFrame = static_cast<UInt32>(channels_ * 2);
+        inputFormat.mBytesPerPacket = inputFormat.mBytesPerFrame;
+
+        bytesPerFrame_ = inputFormat.mBytesPerFrame;
+
+        // 出力フォーマット: AAC (MPEG-4)
+        AudioStreamBasicDescription outputFormat{};
+        outputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
+        outputFormat.mFormatID = kAudioFormatMPEG4AAC;
+        outputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
+
+        OSStatus status = AudioConverterNew(&inputFormat, &outputFormat, &converter_);
+        if (status != noErr) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        // ビットレートを設定する
+        UInt32 bitrateValue = static_cast<UInt32>(bitrate_);
+        AudioConverterSetProperty(
+            converter_,
+            kAudioConverterEncodeBitRate,
+            sizeof(bitrateValue),
+            &bitrateValue);
+
+        // タイムベース: 1/sampleRate で PTS をサンプル数単位で管理する
+        timeBase_ = {1, sampleRate_};
+        encoderName_ = "audiotoolbox_aac_encode";
+        return true;
+    }
+
+    EncodedPacket encode(const AudioFrame& frame) override {
+        if (!converter_ || !frame.isValid()) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+        if (frame.data.empty() || frame.data[0].empty()) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+
+        // PCM サンプルを内部バッファに積む
+        const auto& src = frame.data[0];
+        pcmBuffer_.insert(pcmBuffer_.end(), src.begin(), src.end());
+        currentPts_ = frame.pts;
+
+        // AAC フレームサイズは 1024 samples
+        const UInt32 framesPerPacket = 1024;
+        const UInt32 requiredBytes = framesPerPacket * bytesPerFrame_;
+
+        // 十分なサンプルが溜まったらエンコードを実行する
+        if (pcmBuffer_.size() < requiredBytes) {
+            return {};
+        }
+
+        return encodeChunk(framesPerPacket, requiredBytes);
+    }
+
+    EncodedPacket drain() override {
+        if (!converter_ || pcmBuffer_.empty()) {
+            return {};
+        }
+
+        const UInt32 framesPerPacket = 1024;
+        const UInt32 requiredBytes = framesPerPacket * bytesPerFrame_;
+
+        if (pcmBuffer_.size() >= requiredBytes) {
+            return encodeChunk(framesPerPacket, requiredBytes);
+        }
+
+        // バッファが 1024 サンプルに満たない場合はゼロパディングして最終チャンクをエンコードする
+        if (!pcmBuffer_.empty()) {
+            pcmBuffer_.resize(requiredBytes, 0);
+            return encodeChunk(framesPerPacket, requiredBytes);
+        }
+
+        return {};
+    }
+
+    std::string getEncoderName() const override { return encoderName_; }
+    PbveError getLastError() const override { return lastError_; }
+
+    void close() override {
+        if (converter_) {
+            AudioConverterDispose(converter_);
+            converter_ = nullptr;
+        }
+        pcmBuffer_.clear();
+    }
+
+private:
+    /// 内部 PCM バッファから 1 チャンク (1024 samples) をエンコードする
+    EncodedPacket encodeChunk(UInt32 framesPerPacket, UInt32 requiredBytes) {
+        AudioEncoderInputContext ctx{};
+        ctx.data = pcmBuffer_.data();
+        ctx.dataSize = requiredBytes;
+        ctx.bytesPerFrame = bytesPerFrame_;
+        ctx.consumed = false;
+
+        // AAC 出力バッファ（最大 4096 bytes で十分）
+        const UInt32 outputBufferSize = 4096;
+        std::vector<uint8_t> outputBuffer(outputBufferSize);
+
+        AudioBufferList outputAbl{};
+        outputAbl.mNumberBuffers = 1;
+        outputAbl.mBuffers[0].mNumberChannels = static_cast<UInt32>(channels_);
+        outputAbl.mBuffers[0].mDataByteSize = outputBufferSize;
+        outputAbl.mBuffers[0].mData = outputBuffer.data();
+
+        UInt32 ioOutputDataPacketSize = 1;
+
+        OSStatus status = AudioConverterFillComplexBuffer(
+            converter_,
+            audioEncoderInputDataProc,
+            &ctx,
+            &ioOutputDataPacketSize,
+            &outputAbl,
+            nullptr);
+
+        if (status != noErr || ioOutputDataPacketSize == 0) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+
+        // 消費した PCM をバッファから除去する
+        pcmBuffer_.erase(pcmBuffer_.begin(), pcmBuffer_.begin() + requiredBytes);
+
+        // EncodedPacket を構築する
+        EncodedPacket pkt;
+        pkt.kind = EncodedMediaKind::Audio;
+        pkt.audioCodec = AudioCodec::AAC;
+        pkt.sampleRate = sampleRate_;
+        pkt.channels = channels_;
+        pkt.bitrate = bitrate_;
+        pkt.timeBase = timeBase_;
+        pkt.pts = currentPts_;
+        pkt.dts = pkt.pts;
+        pkt.duration = static_cast<int64_t>(framesPerPacket);
+        pkt.isKeyFrame = true;  // 音声は全フレームがキーフレーム
+
+        const size_t aacSize = outputAbl.mBuffers[0].mDataByteSize;
+        pkt.data.assign(outputBuffer.data(), outputBuffer.data() + aacSize);
+
+        // PTS を次フレーム分進める
+        currentPts_ += static_cast<int64_t>(framesPerPacket);
+
+        return pkt;
+    }
+
+    /// AudioConverter の入力データプロシージャ
+    /// AudioConverter が PCM データを要求するたびに呼ばれる
+    static OSStatus audioEncoderInputDataProc(
+        AudioConverterRef,
+        UInt32* ioNumberDataPackets,
+        AudioBufferList* ioData,
+        AudioStreamPacketDescription** outDataPacketDescription,
+        void* inUserData)
+    {
+        auto* ctx = static_cast<AudioEncoderInputContext*>(inUserData);
+        if (!ctx || ctx->consumed || ctx->dataSize == 0) {
+            *ioNumberDataPackets = 0;
+            ioData->mBuffers[0].mDataByteSize = 0;
+            ioData->mBuffers[0].mData = nullptr;
+            return static_cast<OSStatus>(kAudioCodecProduceOutputPacketNeedsMoreInputData);
+        }
+
+        // 要求パケット数を計算して渡す
+        const UInt32 maxPackets = ctx->dataSize / ctx->bytesPerFrame;
+        const UInt32 packetsToProvide = (*ioNumberDataPackets > maxPackets) ? maxPackets : *ioNumberDataPackets;
+
+        *ioNumberDataPackets = packetsToProvide;
+        ioData->mBuffers[0].mDataByteSize = packetsToProvide * ctx->bytesPerFrame;
+        ioData->mBuffers[0].mData = const_cast<uint8_t*>(ctx->data);
+
+        if (outDataPacketDescription) {
+            *outDataPacketDescription = nullptr;  // PCM は固定サイズなので nullptr で良い
+        }
+
+        ctx->consumed = true;
+        return noErr;
+    }
+
+    AudioConverterRef converter_ = nullptr;
+    PbveError lastError_ = PbveError::None;
+    std::string encoderName_;
+    TimeBase timeBase_;
+    int sampleRate_ = 0;
+    int channels_ = 0;
+    int bitrate_ = 128000;
+    UInt32 bytesPerFrame_ = 0;
+    int64_t currentPts_ = 0;
+    std::vector<uint8_t> pcmBuffer_;   ///< PCM 蓄積バッファ（1024 サンプル単位でエンコード）
+};
+
+} // namespace
+
+// ============================================================
+// ファクトリー関数
+// ============================================================
+
+std::unique_ptr<INativeVideoDecoder> createMacVideoDecoderProvider() {
+    return std::make_unique<MacVideoToolboxDecoderProvider>();
+}
+
+std::unique_ptr<INativeVideoEncoder> createMacVideoEncoderProvider() {
+    return std::make_unique<MacVideoToolboxEncoderProvider>();
+}
+
+std::unique_ptr<INativeAudioDecoder> createMacAudioDecoderProvider() {
+    return std::make_unique<MacAudioDecoderProvider>();
+}
+
+std::unique_ptr<INativeAudioEncoder> createMacAudioEncoderProvider() {
+    return std::make_unique<MacAudioEncoderProvider>();
+}
+
+// ============================================================
+// platformResizeRGBA: バイリニア補間による RGBA 8bit リサイズ
+// 外部フレームワーク不要の純粋 C++ 実装
+// ============================================================
+
+/// macOS 向けサムネイルリサイズ（RGBA 8bit、バイリニア補間）
+/// srcData: RGBA 8bit、ストライドなし（srcW * 4 bytes/row）
+/// 戻り値: RGBA 8bit リサイズ済みデータ（失敗時は空 vector）
+std::vector<uint8_t> platformResizeRGBA(
+    const uint8_t* srcData, int srcW, int srcH,
+    int dstW, int dstH)
+{
+    if (!srcData || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+        return {};
+    }
+
+    std::vector<uint8_t> dstBuffer(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4);
+
+    // スケールファクタを計算する
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
+
+    // バイリニア補間でリサイズする
+    for (int dstY = 0; dstY < dstH; ++dstY) {
+        for (int dstX = 0; dstX < dstW; ++dstX) {
+            // 元画像における対応座標（中央揃え）
+            const float srcXf = (static_cast<float>(dstX) + 0.5f) * scaleX - 0.5f;
+            const float srcYf = (static_cast<float>(dstY) + 0.5f) * scaleY - 0.5f;
+
+            // 整数部と小数部に分離する
+            const int x0 = static_cast<int>(srcXf);
+            const int y0 = static_cast<int>(srcYf);
+            const int x1 = x0 + 1;
+            const int y1 = y0 + 1;
+
+            // 小数部（補間係数）
+            const float fx = srcXf - static_cast<float>(x0);
+            const float fy = srcYf - static_cast<float>(y0);
+
+            // クランプ処理（境界外を端のピクセルで補間する）
+            const int cx0 = x0 < 0 ? 0 : (x0 >= srcW ? srcW - 1 : x0);
+            const int cy0 = y0 < 0 ? 0 : (y0 >= srcH ? srcH - 1 : y0);
+            const int cx1 = x1 < 0 ? 0 : (x1 >= srcW ? srcW - 1 : x1);
+            const int cy1 = y1 < 0 ? 0 : (y1 >= srcH ? srcH - 1 : y1);
+
+            // 4 隅のピクセルポインタを取得する
+            const uint8_t* p00 = srcData + (cy0 * srcW + cx0) * 4;
+            const uint8_t* p10 = srcData + (cy0 * srcW + cx1) * 4;
+            const uint8_t* p01 = srcData + (cy1 * srcW + cx0) * 4;
+            const uint8_t* p11 = srcData + (cy1 * srcW + cx1) * 4;
+
+            uint8_t* dst = dstBuffer.data() + (dstY * dstW + dstX) * 4;
+
+            // 各チャンネルをバイリニア補間する
+            for (int c = 0; c < 4; ++c) {
+                const float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+                const float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+                const float val = top * (1.0f - fy) + bot * fy;
+                dst[c] = static_cast<uint8_t>(val < 0.0f ? 0 : (val > 255.0f ? 255 : val));
+            }
+        }
+    }
+
+    return dstBuffer;
+}
+
+} // namespace pbve
+
+#endif

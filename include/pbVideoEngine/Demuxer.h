@@ -4,10 +4,9 @@
  *
  * 責務:
  *  - ファイルのオープン・クローズ
- *  - AVFormatContextの管理
  *  - ストリーム情報の解析（StreamInfo構築）
- *  - 動画/音声パケットの読み出し（av_read_frame）
- *  - PTSベースのシーク（av_seek_frame / avformat_seek_file）
+ *  - 動画/音声パケットの読み出し
+ *  - PTSベースのシーク
  *  - VFR素材の検出
  *  - 破損ファイルのエラーハンドリング
  */
@@ -18,10 +17,6 @@
 #include <memory>
 #include <string>
 #include <functional>
-
-// FFmpegの型を前方宣言（実装ファイルでのみinclude）
-struct AVFormatContext;
-struct AVPacket;
 
 namespace pbve {
 
@@ -90,11 +85,6 @@ public:
      * @brief デフォルト音声ストリームインデックスを取得
      */
     int getDefaultAudioStreamIndex() const;
-
-    /**
-     * @brief 内部AVFormatContextへのポインタを返す（Decoderが利用）
-     */
-    AVFormatContext* getFormatContext() const;
 
     PbveError getLastError() const;
 

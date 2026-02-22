@@ -5,52 +5,73 @@
 ### 目的
 `pbVideoEngine` は Windows 10+ / macOS Apple Silicon M1+ 両対応のクロスプラットフォームな動画・音声エンコード/デコード/編集エンジンライブラリです。
 
-- 商用利用可能（LGPL安全構成）
-- HW優先デコード/エンコード（SWフォールバック自動）
-- PTSベースのタイムライン制御
-- Audioマスタークロック同期
+- 商用利用可能（FFmpeg 非依存の Native-only 構成）
+- HW 優先デコード/エンコード（SW フォールバック自動）
+- PTS ベースのタイムライン制御
+- Audio マスタークロック同期
+
+### バックエンド構成
+
+本ライブラリは **BackendPolicy** によってバックエンドを切り替えられる設計です。
+
+| Policy | macOS | Windows | 備考 |
+|---|---|---|---|
+| `NativeOnly` | VideoToolbox + AVFoundation + AudioToolbox | Media Foundation + IMFSinkWriter | FFmpeg 非リンク・デフォルト推奨 |
+| `Auto` | Native 優先 → FFmpeg フォールバック | Native 優先 → FFmpeg フォールバック | FFmpeg リンクビルドで有効 |
+| `FfmpegOnly` | FFmpeg のみ | FFmpeg のみ | FFmpeg リンクビルドが必要 |
+
+> 現在のデフォルトビルド（`build_native`）は **NativeOnly 構成**です。FFmpeg は一切リンクしません。
 
 ### アーキテクチャ概観
 
 ```
-┌─────────────────────────────────────────┐
-│          pbVideoEngine (Public API)      │
-│                                         │
-│  open / close / seek / decode / export  │
-└──────────────┬──────────────────────────┘
-               │ PImplパターン
+┌─────────────────────────────────────────────┐
+│          pbVideoEngine (Public API)          │
+│                                             │
+│  open / close / seek / decode / export      │
+│  setBackendPolicy(NativeOnly|Auto|Ffmpeg)   │
+└──────────────┬──────────────────────────────┘
+               │ PImpl パターン
                ▼
-┌─────────────────────────────────────────┐
-│                   Impl                  │
-│                                         │
-│  ┌──────────┐  ┌──────────────────────┐ │
-│  │ Demuxer  │  │  HwAccelManager      │ │
-│  │          │  │  (HWデバイス管理)    │ │
-│  │ av_read  │  └──────────────────────┘ │
-│  │ _frame() │                           │
-│  └────┬─────┘                           │
-│       │ RawPacket                        │
-│  ┌────▼──────┐  ┌──────────────────┐   │
-│  │VideoDecoder│  │  AudioDecoder    │   │
-│  │ HW優先    │  │                  │   │
-│  └────┬──────┘  └────────┬─────────┘   │
-│       │ VideoFrame        │ AudioFrame  │
-│  ┌────▼──────┐  ┌─────────▼──────────┐  │
-│  │FilterGraph │  │  AudioProcessor    │  │
-│  │(setpts,fps │  │  (swresample)      │  │
-│  │ drawtext) │  │  MasterClock↑      │  │
-│  └────┬──────┘  └────────────────────┘  │
-│       │                                  │
-│  ┌────▼──────┐  ┌──────────────────────┐│
-│  │FrameCache │  │  TimelineController  ││
-│  │ (LRU)     │  │  (PTS同期・シーク)   ││
-│  └───────────┘  └──────────────────────┘│
-│                                         │
-│  ┌──────────────────────────────────────┐│
-│  │  VideoEncoder + AudioEncoder + Muxer ││
-│  │  (エクスポートパイプライン)          ││
-│  └──────────────────────────────────────┘│
-└─────────────────────────────────────────┘
+┌─────────────────────────────────────────────┐
+│               Impl (内部実装)                │
+│                                             │
+│  ┌──────────────────────────────────────┐   │
+│  │         BackendPolicy 切り替え        │   │
+│  │  NativeOnly: OS ネイティブのみ使用    │   │
+│  │  Auto:       Native 優先 + FFmpeg FB  │   │
+│  │  FfmpegOnly: FFmpeg のみ使用          │   │
+│  └──────────────────────────────────────┘   │
+│                                             │
+│  ┌──────────────┐  ┌─────────────────────┐  │
+│  │  Demuxer     │  │  HwAccelManager     │  │
+│  │  (コンテナ   │  │  (HW デバイス管理)  │  │
+│  │   パース)    │  └─────────────────────┘  │
+│  └──────┬───────┘                           │
+│         │ RawPacket                          │
+│  ┌──────▼───────┐  ┌─────────────────────┐  │
+│  │ VideoDecoder │  │  AudioDecoder       │  │
+│  │ (HW 優先)    │  │  (OS ネイティブ)    │  │
+│  └──────┬───────┘  └──────────┬──────────┘  │
+│         │ VideoFrame           │ AudioFrame  │
+│  ┌──────▼───────┐  ┌──────────▼──────────┐  │
+│  │ FilterGraph  │  │  AudioProcessor     │  │
+│  │ (setpts/fps  │  │  MasterClock 管理   │  │
+│  │  drawtext)   │  │  (swr 相当処理)     │  │
+│  └──────┬───────┘  └─────────────────────┘  │
+│         │                                    │
+│  ┌──────▼───────┐  ┌─────────────────────┐  │
+│  │  FrameCache  │  │  TimelineController │  │
+│  │  (LRU)       │  │  (PTS 同期・シーク) │  │
+│  └──────────────┘  └─────────────────────┘  │
+│                                             │
+│  ┌──────────────────────────────────────────┐│
+│  │  VideoEncoder + AudioEncoder + Muxer     ││
+│  │  (エクスポートパイプライン)              ││
+│  │  macOS: AVAssetWriter                    ││
+│  │  Windows: IMFSinkWriter                  ││
+│  └──────────────────────────────────────────┘│
+└─────────────────────────────────────────────┘
 ```
 
 ---
@@ -61,159 +82,131 @@
 
 **責務**: コンテナファイルの解析とパケット取り出し
 
-| メソッド | 内部API | 説明 |
-|---------|---------|------|
-| `open()` | `avformat_open_input()` + `avformat_find_stream_info()` | ファイルオープン・ストリーム解析 |
-| `readNextPacket()` | `av_read_frame()` | 次パケット読み出し |
-| `seekToPts()` | `av_seek_frame(AVSEEK_FLAG_BACKWARD)` | キーフレームシーク |
+**NativeOnly 構成での実装**:
+- macOS: `AVAsset` / `AVAssetReader` (AVFoundation) でパケットを読み出す
+- Windows: `IMFSourceReader` (Media Foundation) でパケットを読み出す
 
-**VFR検出ロジック**:
+| メソッド | macOS 内部 API | Windows 内部 API | 説明 |
+|---|---|---|---|
+| `open()` | `AVAsset`, `AVAssetTrack` | `MFCreateSourceReaderFromURL` | ファイルオープン・ストリーム解析 |
+| `readNextPacket()` | `AVAssetReaderOutput copyNextSampleBuffer` | `IMFSourceReader::ReadSample` | 次パケット読み出し |
+| `seekToPts()` | `AVAssetReaderOutput set(timeRange:)` | `IMFSourceReader::SetCurrentPosition` | キーフレームシーク |
+
+**VFR 検出ロジック**:
 ```
-avg_frame_rate と r_frame_rate の差が1%以上 → isVFR = true
+avg_frame_rate と r_frame_rate の差が 1% 以上 → isVFR = true
 ```
 
-**破損ファイル対応**:
-- `avformat_find_stream_info()` エラー時は `PbveError::InvalidFormat` で返却
-- `av_read_frame()` エラー時は EOS として扱う
+> **Note**: NativeOnly 構成では FFmpeg の `av_read_frame()` は使用しない。
 
 ---
 
 ### 2.2 Decoder（デコーダ）
 
-**責務**: パケット→フレームのデコード
+**責務**: パケット → フレームのデコード
 
-**HW優先デコード戦略**:
-```
-for each hwType in priority[]:
-  hwDecName = HwAccelManager::getHwDecoderName(codec, hwType)
-  codec = avcodec_find_decoder_by_name(hwDecName)
-  if codec OK:
-    hwDevice = HwAccelManager::initHwDevice(hwType)
-    if hwDevice OK:
-      USE HW DECODER
-      break
-else:
-  codec = avcodec_find_decoder(codec_id)  // SWフォールバック
-```
+**NativeOnly 構成での HW デコード**:
 
-**HWフレーム転送**:
+| プラットフォーム | デコーダ | 内部 API |
+|---|---|---|
+| macOS | VideoToolbox | `VTDecompressionSession` |
+| Windows | Media Foundation | `IMFTransform` (H.264/HEVC MFT) |
+
+**HW フレーム転送**:
 ```
-if frame.format == AV_PIX_FMT_VIDEOTOOLBOX || D3D11 || CUDA:
-  av_hwframe_transfer_data(swFrame, hwFrame, 0)  // GPUメモリ→CPUメモリ
+macOS:   CMSampleBuffer → CVPixelBuffer → CPU バッファ (NV12/BGRA)
+Windows: IMFSample → IMFMediaBuffer → CPU バッファ (NV12)
 ```
 
 **マルチスレッドデコード**:
-```cpp
-codecCtx->thread_count = 0;  // 自動（CPUコア数に応じて設定）
-codecCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-```
+- macOS: VideoToolbox が内部で並列デコードを管理
+- Windows: MFT が内部で並列デコードを管理
+
+> **Note**: NativeOnly 構成では FFmpeg の `avcodec_*` API は使用しない。
 
 ---
 
 ### 2.3 HwAccelManager
 
-**責務**: HWデバイスコンテキストの管理・HWアクセラ利用可否の判定
+**責務**: HW デバイスコンテキストの管理・HW アクセラ利用可否の判定
 
-**HWアクセラ優先順位**:
+**HW アクセラ優先順位**:
 
 | プラットフォーム | 優先順位 |
-|---------------|---------|
-| macOS | VideoToolbox → SW |
-| Windows | D3D11VA → QSV → NVENC → AMF → SW |
+|---|---|
+| macOS | VideoToolbox → SW (AVFoundation) |
+| Windows | Media Foundation MFT (D3D11 accelerated) → SW |
 
-**HWデコーダ名一覧**:
+**NativeOnly 構成での HW エンコーダ**:
 
-| コーデック | VideoToolbox | D3D11VA | QSV | NVDEC |
-|-----------|-------------|---------|-----|-------|
-| H.264 | h264_videotoolbox | h264_d3d11va | h264_qsv | h264_cuvid |
-| HEVC | hevc_videotoolbox | hevc_d3d11va | hevc_qsv | hevc_cuvid |
-| ProRes | prores_videotoolbox | - | - | - |
-| VP9 | - | vp9_d3d11va | vp9_qsv | vp9_cuvid |
-| AV1 | - | av1_d3d11va | av1_qsv | av1_cuvid |
-
-**HWエンコーダ名一覧**:
-
-| コーデック | VideoToolbox | NVENC | QSV | AMF |
-|-----------|-------------|-------|-----|-----|
-| H.264 | h264_videotoolbox | h264_nvenc | h264_qsv | h264_amf |
-| HEVC | hevc_videotoolbox | hevc_nvenc | hevc_qsv | hevc_amf |
-| AV1 | - | av1_nvenc | av1_qsv | av1_amf |
+| コーデック | macOS | Windows |
+|---|---|---|
+| H.264 | `VTCompressionSession` (VideoToolbox) | `IMFTransform` H264 MFT |
+| HEVC | `VTCompressionSession` (VideoToolbox) | `IMFTransform` HEVC MFT |
+| AAC | `AudioConverter` (AudioToolbox) | `IMFTransform` AAC MFT |
 
 ---
 
 ### 2.4 AudioProcessor（音声プロセッサ）
 
-**責務**: swresampleを使った音声変換 + Audioマスタークロック管理
+**責務**: 音声変換 + Audio マスタークロック管理
+
+**NativeOnly 構成での実装**:
+- macOS: `AudioConverter` (AudioToolbox) でサンプルレート変換・フォーマット変換
+- Windows: `IMFTransform` Resampler MFT で変換
 
 **対応変換**:
-- サンプルレート: 8kHz〜192kHz（任意 → 任意）
-- チャンネル: 1〜64ch（AVChannelLayout対応）
+- サンプルレート: 8kHz 〜 192kHz（任意 → 任意）
+- チャンネル: 1 〜 64ch
 - ビット深度: U8/S16/S32/FLT/DBL（インターリーブ・平面）
 
-**Audioマスタークロック**:
+**Audio マスタークロック**:
 ```
-音声フレームのPTSを秒単位で保持
+音声フレームの PTS を秒単位で保持
 → TimelineController::updateMasterClock() に渡す
 → 動画フレームはこのクロックと同期して表示/スキップを判断
 ```
 
-**FFmpeg APIフロー（擬似コード）**:
-```c
-// 初期化
-swrCtx = swr_alloc();
-av_opt_set_chlayout(swrCtx, "in_chlayout", &srcLayout, 0);
-av_opt_set_chlayout(swrCtx, "out_chlayout", &dstLayout, 0);
-av_opt_set_int(swrCtx, "in_sample_rate", srcRate, 0);
-av_opt_set_int(swrCtx, "out_sample_rate", dstRate, 0);
-av_opt_set_sample_fmt(swrCtx, "in_sample_fmt", srcFmt, 0);
-av_opt_set_sample_fmt(swrCtx, "out_sample_fmt", dstFmt, 0);
-swr_init(swrCtx);
-
-// 変換
-outSamples = av_rescale_rnd(
-    swr_get_delay(swrCtx, srcRate) + inSamples,
-    dstRate, srcRate, AV_ROUND_UP);
-swr_convert(swrCtx, dstData, outSamples, srcData, inSamples);
-```
+> **Note**: NativeOnly 構成では FFmpeg の `swr_convert()` は使用しない。
 
 ---
 
 ### 2.5 FilterGraph（フィルタグラフ）
 
-**責務**: libavfilterを使ったビデオフィルタ処理
+**責務**: ビデオフィルタ処理
 
-**主要フィルタ**:
+**NativeOnly 構成での制限**:
 
-| 用途 | FFmpegフィルタ文字列 | 例 |
-|------|-------------------|---|
-| スロー再生 | `setpts=N*PTS` | 0.5倍速: `setpts=2.0*PTS` |
-| CFR変換 | `fps=N` | 30fps: `fps=30` |
-| スケール | `scale=W:H` | `scale=1920:1080` |
-| テロップ | `drawtext=...` | 後述 |
-| VFR→CFR | `fps=30,settb=1/30` | |
+NativeOnly 構成では FFmpeg の `libavfilter` を使用しない。以下の機能は簡易実装となる。
 
-**drawtext フィルタ例**:
+| 機能 | NativeOnly での実装状況 | 備考 |
+|---|---|---|
+| スロー再生 (setpts) | 対応 | PTS スケーリングで実現 |
+| CFR 変換 (fps) | 対応 | タイムスタンプ補間で実現 |
+| スケール | 対応 (vImage/WIC) | macOS は vImage、Windows は WIC |
+| テロップ (drawtext) | 部分対応（簡易版） | 完全な位置合わせは未対応 |
+| 複合フィルタチェーン | 非対応 | FFmpegOnly ビルドが必要 |
+
+**macOS vImage を使ったスケール処理**:
 ```
-drawtext=fontfile='/path/to/font.ttf':text='テロップ':
-fontsize=48:fontcolor=0xFFFFFFFF:x=50:y=50:
-enable='between(t,1.0,5.0)'
+CVPixelBuffer → vImageBuffer → vImageScale_ARGB8888 → リサイズ後 CVPixelBuffer
 ```
 
-**フィルタグラフ構造**:
+**Windows WIC を使ったスケール処理**:
 ```
-[buffer src] → [フィルタ1] → [フィルタ2] → ... → [buffersink]
+IMFSample → IWICBitmapSource → IWICBitmapScaler → リサイズ後 IMFSample
 ```
 
 ---
 
 ### 2.6 FrameCache（フレームキャッシュ）
 
-**責務**: LRUベースのVideoFrameキャッシュ（PTSキー）
+**責務**: LRU ベースの VideoFrame キャッシュ（PTS キー）
 
-**実装**: `std::list<CacheEntry>` (LRU順序) + `std::map<int64_t, iterator>` (高速ルックアップ)
+**実装**: `std::list<CacheEntry>` (LRU 順序) + `std::map<int64_t, iterator>` (高速ルックアップ)
 
 **キャッシュ戦略**:
-- 同じPTSへの繰り返しアクセス（サムネイル生成等）でデコードを省略
+- 同じ PTS への繰り返しアクセス（サムネイル生成等）でデコードを省略
 - シーク後の連続フレーム再生で前後フレームが残存
 - `evictBefore(pts)` でシーク後の古いフレームを削除
 
@@ -221,9 +214,9 @@ enable='between(t,1.0,5.0)'
 
 ### 2.7 TimelineController（タイムライン制御）
 
-**責務**: AudioマスタークロックとVideo PTSの同期制御
+**責務**: Audio マスタークロックと Video PTS の同期制御
 
-**Audio-Video同期ロジック**:
+**Audio-Video 同期ロジック**:
 ```
 videoPtsSec = pts_to_sec(videoPts, videoTimeBase)
 diff = videoPtsSec - masterClockSec
@@ -236,11 +229,12 @@ else:
   スキップ (video behind)
 ```
 
-**GOP跨ぎシーク**:
+**GOP 跨ぎシーク**:
 ```
-av_seek_frame(formatCtx, streamIdx, targetPts, AVSEEK_FLAG_BACKWARD)
-→ 前のキーフレームまで自動的に戻される
-→ そこからデコードを進めて targetPts まで到達
+macOS:   AVAssetReader の timeRange を先頭キーフレームから設定
+         → キーフレームからデコードを進めて targetPts まで到達
+Windows: IMFSourceReader::SetCurrentPosition でキーフレームシーク
+         → targetPts まで中間フレームを廃棄
 ```
 
 ---
@@ -249,255 +243,164 @@ av_seek_frame(formatCtx, streamIdx, targetPts, AVSEEK_FLAG_BACKWARD)
 
 **責務**: フレームのエンコードと出力ファイル書き出し
 
-**SWエンコーダ（LGPL安全）**:
+**NativeOnly 構成でのエンコーダ**:
 
-| コーデック | エンコーダ名 | 備考 |
-|-----------|------------|------|
-| ProRes | `prores_ks` | FFmpeg native、品質良好 |
-| VP8 | `libvpx` | LGPL |
-| VP9 | `libvpx-vp9` | LGPL |
-| AV1 | `libaom-av1` | LGPL（低速注意） |
-| MPEG-2 | `mpeg2video` | FFmpeg native |
-| H.264 | **libx264は禁止（GPL）** | HW専用 |
-| HEVC | **libx265は禁止（GPL）** | HW専用 |
-| AAC | `aac` | FFmpeg native |
-| MP3 | `libmp3lame` | LGPL ✓ |
-| Opus | `libopus` | BSD ✓ |
-| FLAC | `flac` | FFmpeg native |
+| コーデック | macOS | Windows |
+|---|---|---|
+| H.264 | VideoToolbox (`VTCompressionSession`) | Media Foundation MFT |
+| HEVC | VideoToolbox (`VTCompressionSession`) | Media Foundation MFT |
+| AAC | AudioToolbox (`AudioConverter`) | Media Foundation MFT |
+| ProRes | AVAssetWriter 経由 | 非対応 |
 
-**エクスポートパイプライン**:
+**NativeOnly 構成での Muxer**:
+
+| macOS | Windows |
+|---|---|
+| `AVAssetWriter` + `AVAssetWriterInput` | `IMFSinkWriter` |
+
+**エクスポートパイプライン（NativeOnly）**:
 ```
 seekToPts(startPts)
 while not EOS:
-  pkt = Demuxer::readNextPacket()
-  if pkt.streamIndex == videoStream:
-    frame = VideoDecoder::sendPacket(pkt)
+  sample = Demuxer::readNextPacket()
+  if sample.streamIndex == videoStream:
+    frame = VideoDecoder::decode(sample)
     if frame.pts > endPts: break
-    encoded = VideoEncoder::encode(frame)
-    Muxer::writePacket(encoded)
-  elif pkt.streamIndex == audioStream:
-    frame = AudioDecoder::sendPacket(pkt)
+    encoded = VideoEncoder::encode(frame)   // VTCompressionSession / MFT
+    Muxer::writePacket(encoded)             // AVAssetWriterInput / IMFSinkWriter
+  elif sample.streamIndex == audioStream:
+    frame = AudioDecoder::decode(sample)
     encoded = AudioEncoder::encode(frame)
     Muxer::writePacket(encoded)
-drain VideoEncoder
-drain AudioEncoder
-Muxer::finalize()  // av_write_trailer()
+Muxer::finalize()  // AVAssetWriter.finishWriting / IMFSinkWriter.Finalize
 ```
+
+> **Note**: NativeOnly 構成では FFmpeg の `avcodec_encode_*` / `av_write_frame()` は使用しない。
 
 ---
 
-## 3. HWデコード/エンコード実装フロー（擬似コード）
+## 3. BackendPolicy 切り替え実装
 
-### 3.1 macOS VideoToolbox
+### 3.1 切り替えのタイミング
+
+`setBackendPolicy()` は `open()` の前に呼び出すこと。`open()` 内部でポリシーに応じたバックエンドが選択される。
 
 ```cpp
-// HWデコーダ初期化
-codec = avcodec_find_decoder_by_name("h264_videotoolbox");
-codecCtx = avcodec_alloc_context3(codec);
-avcodec_parameters_to_context(codecCtx, stream->codecpar);
-
-// VideoToolboxはhw_device_ctxなしで直接動作（FFmpegが内部管理）
-avcodec_open2(codecCtx, codec, nullptr);
-
-// デコード
-avcodec_send_packet(codecCtx, pkt);
-avcodec_receive_frame(codecCtx, frame);
-// frame->format == AV_PIX_FMT_VIDEOTOOLBOX
-
-// HWフレーム→SWフレーム転送（NV12）
-swFrame->format = AV_PIX_FMT_NV12;
-av_hwframe_transfer_data(swFrame, frame, 0);
+pbve::pbVideoEngine engine;
+engine.setBackendPolicy(pbve::BackendPolicy::NativeOnly); // open() 前に設定
+engine.open("/path/to/video.mp4");
 ```
 
-### 3.2 Windows D3D11VA
+### 3.2 NativeOnly での制限
 
-```cpp
-// HWデバイス初期化
-av_hwdevice_ctx_create(&hwDeviceCtx, AV_HWDEVICE_TYPE_D3D11VA,
-    nullptr, nullptr, 0);
+- `FfmpegOnly` や FFmpeg フォールバックは使用しない
+- FFmpeg がリンクされていないビルドでは `BackendPolicy::FfmpegOnly` を指定した場合は `open()` が失敗する
+- `libavfilter` を使った複合フィルタチェーンは使用不可
 
-// HWデコーダ初期化
-codec = avcodec_find_decoder_by_name("h264_d3d11va");
-codecCtx->hw_device_ctx = av_buffer_ref(hwDeviceCtx);
-avcodec_open2(codecCtx, codec, nullptr);
+### 3.3 Auto でのフォールバック動作
 
-// デコード→転送
-avcodec_receive_frame(codecCtx, frame);
-// frame->format == AV_PIX_FMT_D3D11
-swFrame->format = AV_PIX_FMT_NV12;
-av_hwframe_transfer_data(swFrame, frame, 0);
 ```
-
-### 3.3 NVENC エンコード
-
-```cpp
-// HWエンコーダ初期化
-codec = avcodec_find_encoder_by_name("h264_nvenc");
-codecCtx = avcodec_alloc_context3(codec);
-codecCtx->width = 1920; codecCtx->height = 1080;
-codecCtx->time_base = {1, 30};
-codecCtx->pix_fmt = AV_PIX_FMT_CUDA;  // CUDA フレームフォーマット
-
-// NVENC固有オプション
-av_opt_set(codecCtx->priv_data, "preset", "p4", 0);  // バランス
-av_opt_set(codecCtx->priv_data, "tune", "hq", 0);
-avcodec_open2(codecCtx, codec, nullptr);
+NativeCodecProvider::open() 試行
+  → 成功: NativeOnly と同等
+  → 失敗: FFmpegCodecProvider::open() 試行（FFmpeg リンク時のみ）
+    → 成功: FFmpeg バックエンドで処理
+    → 失敗: open() false 返却
 ```
 
 ---
 
 ## 4. タイムライン設計（編集用途）
 
-### 4.1 GOP跨ぎ処理
+### 4.1 GOP 跨ぎ処理
 
 ```
-目標PTS: 200
-GOP構造: I(0) P(10) P(20) ... P(190) I(200) P(210) ...
+目標 PTS: 200
+GOP 構造: I(0) P(10) P(20) ... P(190) I(200) P(210) ...
 
-av_seek_frame(AVSEEK_FLAG_BACKWARD) → I(0)にシーク
+シーク操作: I(0) にシーク（最近傍キーフレームへ後退）
 デコードループ: 0, 10, 20, ..., 190 → 廃棄
-PTS==200のフレームを返す
+PTS==200 のフレームを返す
 
-※ GOP長が長い素材（長GOP: GOP=120等）では
-  シーク後に最大4秒分のデコードが必要になる場合がある
+※ GOP 長が長い素材（長 GOP: GOP=120 等）では
+  シーク後に最大 4 秒分のデコードが必要になる場合がある
 ```
 
 ### 4.2 スロー再生
 
 ```
-FilterGraph: setpts=2.0*PTS  (0.5倍速)
-setpts=4.0*PTS               (0.25倍速)
+NativeOnly: setSlowPlaybackRatio(0.5) → PTS を 2.0 倍にスケール
+            出力フレームの PTS = 元 PTS * (1.0 / ratio)
 
-PTS が2倍に伸びることでフレーム表示時間が長くなる
-→ Audioマスタークロックとの同期に注意
-   スロー時はAudioも同じレートでスロー処理が必要
+Audio マスタークロックとの同期:
+  スロー時は Audio も同じ比率でスロー処理が必要
+  AudioProcessor 内でサンプル補間（タイムストレッチ）を行う
 ```
 
-### 4.3 VFR素材
+### 4.3 VFR 素材
 
 ```
-VFR検出: avg_frame_rate != r_frame_rate
-VFR処理: 各フレームのdurationを使ってPTSを計算
-         フレーム番号管理は禁止 → PTSで管理
+VFR 検出: avg_frame_rate != r_frame_rate（1% 以上の差）
+VFR 処理: 各フレームの duration を使って PTS を計算
+          フレーム番号管理は禁止 → PTS で管理
 
-CFR変換: FilterGraph "fps=30" を適用
-         重複フレームを間引き・不足フレームを補完
+CFR 変換: タイムスタンプ補間でフレームレートを均一化
+          （NativeOnly: 重複フレームを間引き・不足フレームを補完）
 ```
 
 ### 4.4 キャッシュ設計（LRU）
 
 ```
-シーク位置: 100秒
-キャッシュ(30フレーム): 98.0〜100.9秒のフレームを保持
+シーク位置: 100 秒
+キャッシュ (30 フレーム): 98.0 〜 100.9 秒のフレームを保持
 
-→ 100.5秒へのシーク: キャッシュヒット（デコード不要）
-→ 120秒へのシーク: キャッシュミス → GOPからデコード
+→ 100.5 秒へのシーク: キャッシュヒット（デコード不要）
+→ 120 秒へのシーク: キャッシュミス → GOP からデコード
 ```
 
 ---
 
-## 5. LGPL安全ビルド構成
+## 5. コーデック対応表（NativeOnly 構成）
 
-### 5.1 禁止フラグ一覧
+### 5.1 動画コーデック
 
-| フラグ | 理由 |
-|-------|------|
-| `--enable-gpl` | GPLライセンスが混入（libx264等が有効になる） |
-| `--enable-nonfree` | 商用利用不可ライセンス（libfdk-aac等） |
-| `--enable-libx264` | GPL（H.264 SWエンコード）|
-| `--enable-libx265` | GPL（HEVC SWエンコード）|
-| `--enable-libfdk-aac` | nonfree（AACエンコード）|
-| `--enable-openssl` | GPL/LGPL混在（httpsストリーミング）|
+| コーデック | macOS デコード | macOS エンコード | Windows デコード | Windows エンコード |
+|---|---|---|---|---|
+| H.264 | VideoToolbox | VideoToolbox | Media Foundation | Media Foundation |
+| HEVC | VideoToolbox | VideoToolbox | Media Foundation | Media Foundation |
+| ProRes | AVFoundation | AVAssetWriter | - | - |
+| VP8 | - | - | - | - |
+| VP9 | - | - | - | - |
+| AV1 | - | - | - | - |
+| MPEG-2 | - | - | - | - |
+| WMV3/VC-1 | - | - | Media Foundation (要テスト) | - |
+| MJPEG | - | - | - | - |
 
-### 5.2 macOS LGPL安全configure
+> VP8/VP9/AV1 等は FfmpegOnly ビルドが必要。
 
-```bash
-./configure \
-  --prefix=/opt/ffmpeg-lgpl \
-  --disable-gpl \
-  --disable-nonfree \
-  --enable-shared \
-  --disable-static \
-  --enable-videotoolbox \
-  --enable-audiotoolbox \
-  --arch=arm64 \
-  --target-os=darwin \
-  --enable-cross-compile \
-  --cc=clang
-```
+### 5.2 音声コーデック
 
-### 5.3 Windows LGPL安全configure（MSYS2/MinGW）
-
-```bash
-./configure \
-  --prefix=/opt/ffmpeg-lgpl-win \
-  --disable-gpl \
-  --disable-nonfree \
-  --enable-shared \
-  --disable-static \
-  --enable-d3d11va \
-  --enable-dxva2 \
-  --target-os=win64 \
-  --arch=x86_64 \
-  --toolchain=msvc
-```
-
-### 5.4 配布時の義務（LGPL v2.1）
-
-1. **動的リンク必須**: 共有ライブラリ（.dylib/.dll）として配布
-2. **FFmpegライブラリの同梱**: avformat, avcodec, avutil, swresample, swscale, avfilter
-3. **ソースコード提供**: FFmpegのソースコードへのリンクまたはソースの提供
-4. **LGPLライセンス文書の同梱**: LGPL v2.1のテキストを同梱
-5. **改変の明示**: FFmpegを改変した場合は改変内容を公開
-
-> **重要**: pbVideoEngineライブラリ自体のソースコードは開示不要（アプリケーション側はプロプライエタリ可）
+| コーデック | macOS | Windows |
+|---|---|---|
+| AAC | AudioToolbox（デコード・エンコード） | Media Foundation（デコード・エンコード） |
+| ALAC | AudioToolbox（デコードのみ） | - |
+| MP3 | AudioToolbox（デコードのみ） | Media Foundation（デコードのみ） |
+| PCM | 対応 | 対応 |
+| Opus / FLAC / Vorbis | - | - |
+| AC-3 / DTS | - | - |
 
 ---
 
-## 6. コーデック対応表（LGPL構成）
-
-### 6.1 動画コーデック
-
-| コーデック | Decode | Encode | HW Decode | HW Encode | ライセンス |
-|-----------|--------|--------|-----------|-----------|-----------|
-| H.264 | ✓ | △(HW専用) | VideoToolbox/D3D11VA/QSV/NVDEC | VideoToolbox/NVENC/QSV/AMF | LGPL(decode) |
-| HEVC | ✓ | △(HW専用) | VideoToolbox/D3D11VA/QSV/NVDEC | VideoToolbox/NVENC/QSV/AMF | LGPL(decode) |
-| ProRes | ✓ | ✓(prores_ks) | VideoToolbox | (VideoToolbox*) | LGPL |
-| VP8 | ✓ | ✓(libvpx) | - | - | LGPL |
-| VP9 | ✓ | ✓(libvpx-vp9) | D3D11VA/QSV/NVDEC | - | LGPL |
-| AV1 | ✓ | ✓(libaom-av1) | D3D11VA/QSV/NVDEC | NVENC/QSV/AMF | LGPL |
-| MPEG-2 | ✓ | ✓ | D3D11VA/QSV | - | LGPL |
-| MPEG-4 | ✓ | ✓ | - | - | LGPL |
-| WMV3/VC-1 | ✓ | △ | D3D11VA | - | LGPL |
-| MJPEG | ✓ | ✓ | - | - | LGPL |
-
-> △: 制限あり　* ProResのVideoToolboxエンコードはFFmpegでは未実装（将来対応）
-
-### 6.2 音声コーデック
-
-| コーデック | Decode | Encode | エンコーダ名 | ライセンス |
-|-----------|--------|--------|------------|-----------|
-| PCM (全種) | ✓ | ✓ | `pcm_*` | LGPL |
-| AAC | ✓ | ✓ | `aac` (native) | LGPL |
-| MP3 | ✓ | ✓ | `libmp3lame` | LGPL ✓ |
-| Opus | ✓ | ✓ | `libopus` | BSD |
-| FLAC | ✓ | ✓ | `flac` | LGPL |
-| Vorbis | ✓ | ✓ | `libvorbis` | BSD |
-| ALAC | ✓ | ✓ | `alac` (native) | LGPL |
-| AC-3 | ✓ | ✓ | `ac3` | LGPL |
-
----
-
-## 7. 実装リスクと対策
+## 6. 実装リスクと対策
 
 | リスク | 症状 | 対策 |
-|-------|------|------|
-| **長GOP素材** | シークが遅い (最大5秒) | GOPサイズを把握しキャッシュ充実化 |
-| **破損ファイル** | `av_read_frame` エラー | エラーを `PbveError::IoError` で返し上位に通知 |
-| **VFR素材** | 再生速度がおかしい | `avg_frame_rate` でVFR検出、PTSベース管理徹底 |
-| **高チャンネルPCM** | 64ch対応時のメモリ増大 | AVChannelLayout対応、平面形式で処理 |
-| **HW初期化失敗** | デバイスなし/ドライバ問題 | SWフォールバック自動切替 |
-| **ProRes HWエンコード** | VideoToolboxエンコーダなし | `prores_ks` SWエンコーダで対応 |
-| **H.264 SWエンコード** | libx264=GPLのため使用不可 | HWエンコーダ必須（HW非対応環境では非対応を通知） |
-| **ffmpegバージョン差** | AVChannelLayout新旧API差 | バージョン分岐 (`LIBAVUTIL_VERSION_MAJOR`) |
-| **PTS不正値** | `AV_NOPTS_VALUE` (INT64_MIN) | sanitizePts()で0に補正 |
+|---|---|---|
+| **長 GOP 素材** | シークが遅い（最大 5 秒） | GOP サイズを把握しキャッシュ充実化 |
+| **破損ファイル** | Demuxer エラー | `PbveError::IoError` で返し上位に通知 |
+| **VFR 素材** | 再生速度がおかしい | `avg_frame_rate` で VFR 検出、PTS ベース管理徹底 |
+| **高チャンネル PCM** | 64ch 対応時のメモリ増大 | 平面形式で処理 |
+| **HW 初期化失敗** | デバイスなし/ドライバ問題 | SW フォールバック自動切替 |
+| **ProRes HW エンコード (macOS)** | AVAssetWriter 依存 | AVAssetWriter 経由で対応 |
+| **H.264 エンコード (NativeOnly)** | libx264 不使用 | HW エンコーダ（VideoToolbox/MFT）専用 |
+| **Windows 未実機検証** | MFT コード動作未確認 | CI 環境での Windows ビルドテストが必要 |
+| **WIC リサイズ** | サムネイルリサイズ失敗の可能性 | 失敗時はフルサイズで返却（テスト側でスキップ扱い） |
+| **PTS 不正値** | `AV_NOPTS_VALUE` (INT64_MIN) 相当 | sanitizePts() で 0 に補正 |

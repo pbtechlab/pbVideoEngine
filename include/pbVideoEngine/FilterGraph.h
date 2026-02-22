@@ -1,12 +1,12 @@
 /**
  * @file FilterGraph.h
- * @brief FFmpeg libavfilter ベースのフィルタグラフ
+ * @brief ビデオフィルタグラフ
  *
  * 責務:
- *  - フィルタチェーンの構築・管理（avfilter_graph_alloc等）
- *  - スロー再生（setpts=PTS/0.5等）
- *  - CFR変換（fps=30等）
- *  - スケール変換（scale=1920:1080等）
+ *  - フィルタチェーンの構築・管理
+ *  - スロー再生
+ *  - CFR変換
+ *  - スケール変換
  *  - テロップ挿入（drawtext フィルタ）
  *  - VFR→CFR変換
  *  - フィルタグラフへのフレーム入出力
@@ -18,9 +18,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-struct AVFilterGraph;
-struct AVFilterContext;
 
 namespace pbve {
 
@@ -39,7 +36,7 @@ struct FilterConfig {
     int dstHeight = 0;       ///< 0=srcと同じ
     PixelFormat dstFormat = PixelFormat::None;  ///< None=srcと同じ
 
-    /// 追加フィルタ文字列（FFmpeg filter_complex書式）
+    /// 追加フィルタ設定文字列
     /// 例: "setpts=2.0*PTS,fps=30"
     std::string filterString;
 
@@ -49,7 +46,7 @@ struct FilterConfig {
 
 /**
  * @class FilterGraph
- * @brief libavfilterベースのビデオフィルタグラフ
+ * @brief ビデオフィルタグラフ
  */
 class FilterGraph {
 public:

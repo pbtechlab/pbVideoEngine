@@ -6,7 +6,6 @@
  * 動画・音声エンコード/デコード/編集エンジン
  *
  * ライセンス: LGPL安全構成（商用利用可能）
- * FFmpegをバックエンドとして使用
  *
  * 設計原則:
  *  - フレーム番号管理禁止 → 常にPTS + time_base管理
@@ -17,6 +16,7 @@
 #pragma once
 
 #include "Types.h"
+#include "NativeCodecProvider.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,6 +97,17 @@ public:
      * @param maxFrames キャッシュする最大フレーム数
      */
     void setFrameCacheSize(int maxFrames);
+
+    /**
+     * @brief 実装バックエンドの選択ポリシーを設定する
+     * @param policy Auto / NativeOnly / FfmpegOnly
+     */
+    void setBackendPolicy(BackendPolicy policy);
+
+    /**
+     * @brief 現在のバックエンド選択ポリシーを取得する
+     */
+    BackendPolicy getBackendPolicy() const;
 
     // ============================================================
     // ファイル操作
@@ -293,9 +304,9 @@ private:
 const char* getVersion();
 
 /**
- * @brief FFmpegのバージョン文字列を返す
+ * @brief ライブラリのバックエンド情報を返す
  */
-const char* getFfmpegVersion();
+const char* getBackendInfo();
 
 /**
  * @brief 指定プラットフォームで利用可能なHWアクセル一覧を返す

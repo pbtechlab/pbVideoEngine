@@ -3,12 +3,12 @@
  * @brief 動画・音声デコーダ
  *
  * 責務:
- *  - AVCodecContext の初期化（HW優先、SWフォールバック）
- *  - パケットからフレームへのデコード（avcodec_send_packet / avcodec_receive_frame）
- *  - HWフレームのSWフレームへの転送（av_hwframe_transfer_data）
+ *  - デコーダの初期化（OSネイティブ動画デコーダ優先）
+ *  - パケットからフレームへのデコード
+ *  - HWフレームのSWフレームへの転送
  *  - VideoFrame / AudioFrame への変換
- *  - シーク後のバッファフラッシュ（avcodec_flush_buffers）
- *  - マルチスレッドデコード設定（AVCodecContext::thread_count）
+ *  - シーク後のバッファフラッシュ
+ *  - マルチスレッドデコード設定
  */
 
 #pragma once
@@ -17,9 +17,6 @@
 #include "Demuxer.h"
 #include "HwAccelManager.h"
 #include <memory>
-
-struct AVCodecContext;
-struct AVStream;
 
 namespace pbve {
 
@@ -37,12 +34,12 @@ public:
 
     /**
      * @brief デコーダを初期化する
-     * @param stream AVStream（DemuxerのAVFormatContextから取得）
+     * @param streamInfo 動画ストリーム情報
      * @param hwAccelMgr HWアクセルマネージャ（nullptr=SW強制）
      * @param priority HW優先順リスト（空=自動）
      * @return 成功=true
      */
-    bool init(AVStream* stream, HwAccelManager* hwAccelMgr,
+    bool init(const VideoStreamInfo& streamInfo, HwAccelManager* hwAccelMgr,
               const std::vector<HwAccelType>& priority = {});
 
     /**
@@ -68,7 +65,7 @@ public:
     HwAccelType getActiveHwAccel() const;
 
     /**
-     * @brief 使用中デコーダ名（FFmpeg codec name）
+     * @brief 使用中デコーダ名
      */
     std::string getDecoderName() const;
 
@@ -95,7 +92,7 @@ public:
     /**
      * @brief デコーダを初期化する
      */
-    bool init(AVStream* stream);
+    bool init(const AudioStreamInfo& streamInfo);
 
     void flush();
 
