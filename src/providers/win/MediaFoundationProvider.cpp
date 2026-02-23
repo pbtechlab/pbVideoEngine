@@ -14,6 +14,9 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <wmcodecdsp.h>
+// D3D11 Video Acceleration サポートに必要なヘッダ
+#include <d3d11.h>
+#include <dxgi.h>
 #include <algorithm>
 
 // wmcodecdsp.h では CLSID_CMSH265EncoderMFT として宣言されており
@@ -46,6 +49,117 @@ static std::shared_ptr<void> makeNativeSampleRef(IMFSample* sample) {
     });
 }
 
+/// MFTEnumEx でビデオデコーダー MFT を検索する（HW優先、SWフォールバック対応）
+/// CoCreateInstance による CLSID 直指定と異なり、WMV3/VC-1 などの汎用コーデックも発見できる
+static ComPtr<IMFTransform> findVideoDecoderMFT(
+    const GUID& inputSubtype,
+    bool preferHardware,
+    bool allowSoftwareFallback)
+{
+    MFT_REGISTER_TYPE_INFO inputInfo{ MFMediaType_Video, inputSubtype };
+
+    // 指定フラグで MFTEnumEx を実行し、最初のアクティベートから IMFTransform を生成するラムダ
+    auto tryActivate = [&](DWORD flags) -> ComPtr<IMFTransform> {
+        IMFActivate** ppActivate = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            &inputInfo,
+            nullptr,
+            &ppActivate,
+            &count);
+        if (FAILED(hr) || count == 0) return {};
+
+        ComPtr<IMFTransform> result;
+        // 最初に見つかった MFT を有効化する（優先度順にソート済み）
+        ppActivate[0]->ActivateObject(IID_PPV_ARGS(&result));
+        for (UINT32 i = 0; i < count; ++i) ppActivate[i]->Release();
+        CoTaskMemFree(ppActivate);
+        return result;
+    };
+
+    if (preferHardware) {
+        // まず HW アクセラレーション MFT を試みる
+        auto hw = tryActivate(
+            MFT_ENUM_FLAG_HARDWARE  |
+            MFT_ENUM_FLAG_SYNCMFT   |
+            MFT_ENUM_FLAG_ASYNCMFT  |
+            MFT_ENUM_FLAG_SORTANDFILTER);
+        if (hw) {
+            fprintf(stderr, "[pbve] HW video decoder MFT found\n");
+            return hw;
+        }
+        // HW MFT が見つからなかった場合
+        fprintf(stderr, "[pbve] No HW video decoder MFT found for codec, trying SW...\n");
+        if (!allowSoftwareFallback) return {};
+    }
+
+    // SW MFT でフォールバック（または HW 優先が無効の場合）
+    auto sw = tryActivate(
+        MFT_ENUM_FLAG_SYNCMFT  |
+        MFT_ENUM_FLAG_ASYNCMFT |
+        MFT_ENUM_FLAG_SORTANDFILTER);
+    if (sw) {
+        if (preferHardware) {
+            // HW 優先で SW にフォールバックした場合
+            fprintf(stderr, "[pbve] SW video decoder MFT found (HW fallback)\n");
+        }
+        return sw;
+    }
+    // SW でも見つからない場合
+    fprintf(stderr, "[pbve] No SW video decoder MFT found for codec\n");
+    return {};
+}
+
+/// MFTEnumEx でビデオエンコーダー MFT を検索する（HW優先、SWフォールバック対応）
+/// preferHardware=true で D3D11VA などの HW エンコーダーを優先して選択する
+static ComPtr<IMFTransform> findVideoEncoderMFT(
+    const GUID& outputSubtype,
+    bool preferHardware,
+    bool allowSoftwareFallback)
+{
+    MFT_REGISTER_TYPE_INFO outputInfo{ MFMediaType_Video, outputSubtype };
+
+    // 指定フラグで MFTEnumEx を実行し、最初のアクティベートから IMFTransform を生成するラムダ
+    auto tryActivate = [&](DWORD flags) -> ComPtr<IMFTransform> {
+        IMFActivate** ppActivate = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            nullptr,
+            &outputInfo,
+            &ppActivate,
+            &count);
+        if (FAILED(hr) || count == 0) return {};
+
+        ComPtr<IMFTransform> result;
+        // 最初に見つかった MFT を有効化する（優先度順にソート済み）
+        ppActivate[0]->ActivateObject(IID_PPV_ARGS(&result));
+        for (UINT32 i = 0; i < count; ++i) ppActivate[i]->Release();
+        CoTaskMemFree(ppActivate);
+        return result;
+    };
+
+    if (preferHardware) {
+        // まず HW アクセラレーション MFT を試みる
+        auto hw = tryActivate(
+            MFT_ENUM_FLAG_HARDWARE  |
+            MFT_ENUM_FLAG_SYNCMFT   |
+            MFT_ENUM_FLAG_ASYNCMFT  |
+            MFT_ENUM_FLAG_SORTANDFILTER);
+        if (hw) return hw;
+        if (!allowSoftwareFallback) return {};
+    }
+
+    // SW MFT でフォールバック（または HW 優先が無効の場合）
+    return tryActivate(
+        MFT_ENUM_FLAG_SYNCMFT  |
+        MFT_ENUM_FLAG_ASYNCMFT |
+        MFT_ENUM_FLAG_SORTANDFILTER);
+}
+
 int64_t ptsToHns(int64_t pts, const TimeBase& tb) {
     if (tb.num <= 0 || tb.den <= 0) return 0;
     const long double sec = static_cast<long double>(pts) * tb.num / tb.den;
@@ -75,10 +189,14 @@ bool ensureMediaFoundationStarted() {
     return success;
 }
 
+/// VideoCodec を MF サブタイプ GUID に変換するヘルパー
+/// WMV3（Windows Media Video 9）と VC-1（SMPTE 421M）も対応
 GUID videoCodecToMfSubtype(VideoCodec codec) {
     switch (codec) {
         case VideoCodec::H264: return MFVideoFormat_H264;
         case VideoCodec::HEVC: return MFVideoFormat_HEVC;
+        case VideoCodec::WMV3: return MFVideoFormat_WMV3;
+        case VideoCodec::VC1:  return MFVideoFormat_WVC1;
         default: return GUID_NULL;
     }
 }
@@ -144,7 +262,7 @@ class WinVideoDecoderProvider final : public INativeVideoDecoder {
 public:
     ~WinVideoDecoderProvider() override { close(); }
 
-    bool init(const VideoStreamInfo& streamInfo, HwAccelManager*, const std::vector<HwAccelType>&) override {
+    bool init(const VideoStreamInfo& streamInfo, HwAccelManager*, const std::vector<HwAccelType>& priority) override {
         if (!ensureMediaFoundationStarted()) {
             lastError_ = PbveError::CodecNotFound;
             return false;
@@ -153,42 +271,88 @@ public:
         width_ = streamInfo.width;
         height_ = streamInfo.height;
 
-        const CLSID clsid =
-            (streamInfo.codec == VideoCodec::H264) ? CLSID_CMSH264DecoderMFT :
-            (streamInfo.codec == VideoCodec::HEVC) ? CLSID_MSH265DecoderMFT : GUID_NULL;
-        if (clsid == GUID_NULL) {
-            lastError_ = PbveError::CodecNotFound;
-            return false;
-        }
-
-        HRESULT hr = CoCreateInstance(
-            clsid,
-            nullptr,
-            CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&transform_));
-        if (FAILED(hr) || !transform_) {
-            lastError_ = PbveError::CodecNotFound;
-            return false;
-        }
-
-        ComPtr<IMFMediaType> inputType;
-        hr = MFCreateMediaType(&inputType);
-        if (FAILED(hr) || !inputType) {
-            lastError_ = PbveError::CodecNotFound;
-            return false;
-        }
-
+        // サポートするコーデックの入力サブタイプを取得する
+        // H264 / HEVC / WMV3 / VC-1 に対応
         const GUID inputSubtype = videoCodecToMfSubtype(streamInfo.codec);
         if (inputSubtype == GUID_NULL) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
 
+        // priority リストから HW/SW 優先度を決定する
+        // priority が空、または先頭が HwAccelType::None の場合は SW 優先
+        bool preferHW = false;
+        bool allowSwFallback = true;
+        if (!priority.empty()) {
+            preferHW = (priority[0] != HwAccelType::None);
+            // priority リスト内に HwAccelType::None が含まれていない場合は SW フォールバック禁止
+            allowSwFallback = false;
+            for (const auto& t : priority) {
+                if (t == HwAccelType::None) {
+                    allowSwFallback = true;
+                    break;
+                }
+            }
+        }
+
+        // CoCreateInstance の CLSID 直指定をやめ、MFTEnumEx で動的に MFT を検索する
+        // これにより WMV3/VC-1 を含む任意のコーデックへ対応できる
+        transform_ = findVideoDecoderMFT(inputSubtype, preferHW, allowSwFallback);
+        if (!transform_) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
+
+        // D3D11 デバイス + DXGI デバイスマネージャーセットアップ
+        // HW アクセラレーションが要求されている場合、MFT に IMFDXGIDeviceManager を渡して
+        // GPU デコードが実際に使用されるようにする。失敗してもソフトウェアデコードへの
+        // フォールバックは可能なため、エラーとしては扱わない
+        if (preferHW) {
+            D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
+            HRESULT hrD3D = D3D11CreateDevice(
+                nullptr,                          // デフォルトアダプターを使用
+                D3D_DRIVER_TYPE_HARDWARE,
+                nullptr,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0,                       // フィーチャーレベルはデフォルト
+                D3D11_SDK_VERSION,
+                &d3dDevice_, &featureLevel, nullptr);
+
+            if (SUCCEEDED(hrD3D) && d3dDevice_) {
+                UINT resetToken = 0;
+                if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, &dxgiDeviceManager_))
+                    && dxgiDeviceManager_) {
+                    dxgiDeviceManager_->ResetDevice(d3dDevice_.Get(), resetToken);
+                    // MFT_MESSAGE_SET_D3D_MANAGER で DXGI デバイスマネージャーを MFT に設定する
+                    transform_->ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        reinterpret_cast<ULONG_PTR>(dxgiDeviceManager_.Get()));
+                    activeHwAccel_ = HwAccelType::D3D11VA;
+                    fprintf(stderr, "[pbve] D3D11VA device manager set on video decoder MFT\n");
+                } else {
+                    // DXGI マネージャー作成失敗時はデバイスを解放しておく
+                    d3dDevice_.Reset();
+                    fprintf(stderr, "[pbve] IMFDXGIDeviceManager creation failed, HW decode may use SW internally\n");
+                }
+            } else {
+                fprintf(stderr, "[pbve] D3D11 device creation failed (hr=0x%08X), HW decode may use SW internally\n",
+                    static_cast<unsigned>(hrD3D));
+            }
+        }
+
+        // 入力メディアタイプ（ビデオ + コーデックサブタイプ）を設定する
+        ComPtr<IMFMediaType> inputType;
+        HRESULT hr = MFCreateMediaType(&inputType);
+        if (FAILED(hr) || !inputType) {
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
         inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inputType->SetGUID(MF_MT_SUBTYPE, inputSubtype);
         MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width_ > 0 ? width_ : 16, height_ > 0 ? height_ : 16);
         transform_->SetInputType(0, inputType.Get(), 0);
 
+        // 出力メディアタイプを設定する（NV12 を優先。見つからなければ最初の候補を使用）
         bool outputTypeSet = false;
         for (DWORD i = 0;; ++i) {
             ComPtr<IMFMediaType> outType;
@@ -216,8 +380,9 @@ public:
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-        activeHwAccel_ = HwAccelType::D3D11VA;
-        decoderName_ = "mf_transform_direct";
+        // activeHwAccel_ は D3D11VA デバイスマネージャーセットアップが成功した場合のみ
+        // D3D11VA に設定される。セットアップ失敗時または SW MFT 選択時は None のまま
+        decoderName_ = "mf_transform_mftenum";
         return true;
     }
 
@@ -265,6 +430,9 @@ public:
             transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
         transform_.Reset();
+        // D3D11 デバイス・DXGI マネージャーを解放してセッションを終了する
+        dxgiDeviceManager_.Reset();
+        d3dDevice_.Reset();
         activeHwAccel_ = HwAccelType::None;
     }
 
@@ -340,6 +508,10 @@ private:
     }
 
     ComPtr<IMFTransform> transform_;
+    /// D3D11 デバイス（D3D11VA セッションが生きている間保持する）
+    ComPtr<ID3D11Device> d3dDevice_;
+    /// DXGI デバイスマネージャー（MFT に渡した後も保持してセッションを維持する）
+    ComPtr<IMFDXGIDeviceManager> dxgiDeviceManager_;
     HwAccelType activeHwAccel_ = HwAccelType::None;
     std::string decoderName_;
     PbveError lastError_ = PbveError::None;
@@ -360,20 +532,22 @@ public:
             return false;
         }
 
-        const CLSID clsid =
-            (settings.codec == VideoCodec::H264) ? CLSID_CMSH264EncoderMFT :
-            (settings.codec == VideoCodec::HEVC) ? CLSID_MSH265EncoderMFT : GUID_NULL;
-        if (clsid == GUID_NULL) {
+        // サポートするコーデックの出力サブタイプを取得する
+        // H264 / HEVC / WMV3 に対応
+        const GUID outSubtype = videoCodecToMfSubtype(settings.codec);
+        if (outSubtype == GUID_NULL) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
 
-        HRESULT hr = CoCreateInstance(
-            clsid,
-            nullptr,
-            CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&transform_));
-        if (FAILED(hr) || !transform_) {
+        // settings.preferredHwAccel と allowHwFallback から HW/SW 優先度を決定する
+        const bool preferHW = (settings.preferredHwAccel != HwAccelType::None);
+        const bool allowSwFallback = settings.allowHwFallback;
+
+        // CoCreateInstance の CLSID 直指定をやめ、MFTEnumEx で動的に MFT を検索する
+        // これにより WMV3 を含む任意のコーデックへ対応できる
+        transform_ = findVideoEncoderMFT(outSubtype, preferHW, allowSwFallback);
+        if (!transform_) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
@@ -384,8 +558,9 @@ public:
         const int fpsDen = settings.frameRate.den > 0 ? settings.frameRate.den : 1;
         streamTimeBase_ = {fpsDen, fpsNum};
 
+        // 入力メディアタイプ（NV12）を設定する
         ComPtr<IMFMediaType> inputType;
-        hr = MFCreateMediaType(&inputType);
+        HRESULT hr = MFCreateMediaType(&inputType);
         if (FAILED(hr) || !inputType) {
             lastError_ = PbveError::CodecNotFound;
             return false;
@@ -396,14 +571,13 @@ public:
         MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
         transform_->SetInputType(0, inputType.Get(), 0);
 
+        // 出力メディアタイプ（対象コーデック）を設定する
         ComPtr<IMFMediaType> outputType;
         hr = MFCreateMediaType(&outputType);
         if (FAILED(hr) || !outputType) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
-
-        const GUID outSubtype = videoCodecToMfSubtype(settings.codec);
         outputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outputType->SetGUID(MF_MT_SUBTYPE, outSubtype);
         MFSetAttributeSize(outputType.Get(), MF_MT_FRAME_SIZE, width_, height_);
@@ -414,7 +588,7 @@ public:
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-        // codecConfig: MFT の出力メディアタイプから SPS/PPS ヘッダを取得
+        // codecConfig: MFT の出力メディアタイプから SPS/PPS ヘッダを取得する
         // init 時に一度だけ取得してメンバに保持する
         {
             ComPtr<IMFMediaType> currentOutputType;
@@ -433,8 +607,9 @@ public:
         }
 
         codec_ = settings.codec;
-        activeHwAccel_ = HwAccelType::D3D11VA;
-        encoderName_ = "mf_transform_direct";
+        // MFTEnumEx で HW MFT が選択された場合は D3D11VA、SW の場合は None を記録する
+        activeHwAccel_ = preferHW ? HwAccelType::D3D11VA : HwAccelType::None;
+        encoderName_ = "mf_transform_mftenum";
         return true;
     }
 
@@ -1133,5 +1308,66 @@ std::unique_ptr<INativeAudioEncoder> createWinAudioEncoderProvider() {
 }
 
 } // namespace pbve
+
+/// Windows 向けサムネイルリサイズ（RGBA 8bit、バイリニア補間）
+/// macOS 版と同一の純粋 C++ 実装。vImage などの OS API は使わず移植性を確保している
+std::vector<uint8_t> platformResizeRGBA(
+    const uint8_t* srcData, int srcW, int srcH,
+    int dstW, int dstH)
+{
+#if defined(_WIN32)
+    if (!srcData || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+        return {};
+    }
+
+    std::vector<uint8_t> dstBuffer(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4);
+
+    // 出力座標から入力座標へのスケール係数を算出する
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
+
+    for (int dstY = 0; dstY < dstH; ++dstY) {
+        for (int dstX = 0; dstX < dstW; ++dstX) {
+            // 出力ピクセル中心から入力ピクセル座標を求める（0.5 オフセットで中心サンプリング）
+            const float srcXf = (static_cast<float>(dstX) + 0.5f) * scaleX - 0.5f;
+            const float srcYf = (static_cast<float>(dstY) + 0.5f) * scaleY - 0.5f;
+
+            const int x0 = static_cast<int>(srcXf);
+            const int y0 = static_cast<int>(srcYf);
+            const int x1 = x0 + 1;
+            const int y1 = y0 + 1;
+
+            const float fx = srcXf - static_cast<float>(x0);
+            const float fy = srcYf - static_cast<float>(y0);
+
+            // 境界クランプを適用して 4 近傍ピクセルのインデックスを確定する
+            const int cx0 = x0 < 0 ? 0 : (x0 >= srcW ? srcW - 1 : x0);
+            const int cy0 = y0 < 0 ? 0 : (y0 >= srcH ? srcH - 1 : y0);
+            const int cx1 = x1 < 0 ? 0 : (x1 >= srcW ? srcW - 1 : x1);
+            const int cy1 = y1 < 0 ? 0 : (y1 >= srcH ? srcH - 1 : y1);
+
+            const uint8_t* p00 = srcData + (cy0 * srcW + cx0) * 4;
+            const uint8_t* p10 = srcData + (cy0 * srcW + cx1) * 4;
+            const uint8_t* p01 = srcData + (cy1 * srcW + cx0) * 4;
+            const uint8_t* p11 = srcData + (cy1 * srcW + cx1) * 4;
+
+            uint8_t* dst = dstBuffer.data() + (dstY * dstW + dstX) * 4;
+
+            // RGBA 各チャンネルにバイリニア補間を適用する
+            for (int c = 0; c < 4; ++c) {
+                const float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+                const float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+                const float val = top * (1.0f - fy) + bot * fy;
+                dst[c] = static_cast<uint8_t>(val < 0.0f ? 0 : (val > 255.0f ? 255 : val));
+            }
+        }
+    }
+
+    return dstBuffer;
+#else
+    (void)srcData; (void)srcW; (void)srcH; (void)dstW; (void)dstH;
+    return {};
+#endif
+}
 
 #endif

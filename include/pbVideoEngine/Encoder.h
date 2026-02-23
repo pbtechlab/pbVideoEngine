@@ -95,6 +95,28 @@ public:
     void close();
     PbveError getLastError() const;
 
+    // ============================================================
+    // 高度エンコード制御（タスク11）
+    // ============================================================
+
+    /**
+     * @brief キーフレーム間隔を設定する
+     * @param intervalFrames フレーム数（0=エンコーダ自動）
+     */
+    void setKeyframeInterval(int intervalFrames);
+
+    /**
+     * @brief 指定 PTS でキーフレームを強制挿入する
+     * @param pts 強制キーフレームの PTS
+     */
+    void forceKeyframeAtPts(int64_t pts);
+
+    /**
+     * @brief Closed GOP モードを設定する
+     * @param enabled true=Closed GOP（GOP間参照禁止）
+     */
+    void setClosedGop(bool enabled);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -13,6 +13,8 @@ set(PBVE_PLATFORM_LIBRARIES
     "-framework Foundation"
     "-framework AudioToolbox"
     "-framework AVFoundation"
+    "-framework Metal"
+    "-framework MetalKit"
 )
 
 add_compile_options(-arch arm64)

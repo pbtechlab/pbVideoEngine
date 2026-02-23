@@ -18,7 +18,76 @@ static VideoCodec codecTypeFromCMFormat(CMFormatDescriptionRef fmt) {
     switch (type) {
         case kCMVideoCodecType_H264: return VideoCodec::H264;
         case kCMVideoCodecType_HEVC: return VideoCodec::HEVC;
+        // AppleProRes 系は全プロファイルをまとめて ProRes として返す
+        case kCMVideoCodecType_AppleProRes4444:
+        case kCMVideoCodecType_AppleProRes422HQ:
+        case kCMVideoCodecType_AppleProRes422:
+        case kCMVideoCodecType_AppleProRes422LT:
+        case kCMVideoCodecType_AppleProRes422Proxy:
+            return VideoCodec::ProRes;
         default: return VideoCodec::None;
+    }
+}
+
+/// CMFormatDescription の拡張属性からカラースペース情報を VideoStreamInfo に設定する
+static void fillColorInfoForVideo(VideoStreamInfo& vsi, CMFormatDescriptionRef fmt) {
+    if (!fmt) return;
+
+    CFStringRef colorPrimariesKey = (CFStringRef)CMFormatDescriptionGetExtension(
+        fmt, kCMFormatDescriptionExtension_ColorPrimaries);
+    if (colorPrimariesKey) {
+        if (CFStringCompare(colorPrimariesKey,
+                kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+                0) == kCFCompareEqualTo) {
+            vsi.colorPrimaries = ColorPrimaries::BT709;
+        } else if (CFStringCompare(colorPrimariesKey,
+                kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+                0) == kCFCompareEqualTo) {
+            vsi.colorPrimaries = ColorPrimaries::BT2020;
+        } else if (CFStringCompare(colorPrimariesKey,
+                kCMFormatDescriptionColorPrimaries_P3_D65,
+                0) == kCFCompareEqualTo) {
+            vsi.colorPrimaries = ColorPrimaries::SMPTE432;
+        } else if (CFStringCompare(colorPrimariesKey,
+                kCMFormatDescriptionColorPrimaries_SMPTE_C,
+                0) == kCFCompareEqualTo) {
+            vsi.colorPrimaries = ColorPrimaries::SMPTE170M;
+        }
+        // その他は Unspecified のまま
+    }
+
+    CFStringRef transferFuncKey = (CFStringRef)CMFormatDescriptionGetExtension(
+        fmt, kCMFormatDescriptionExtension_TransferFunction);
+    if (transferFuncKey) {
+        if (CFStringCompare(transferFuncKey,
+                kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                0) == kCFCompareEqualTo) {
+            vsi.transferCharacteristics = TransferCharacteristics::BT709;
+        } else if (CFStringCompare(transferFuncKey,
+                kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+                0) == kCFCompareEqualTo) {
+            // PQ (HDR10) → SMPTE2084、かつ HDR フラグを立てる
+            vsi.transferCharacteristics = TransferCharacteristics::SMPTE2084;
+            vsi.isHDR = true;
+        } else if (CFStringCompare(transferFuncKey,
+                kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG,
+                0) == kCFCompareEqualTo) {
+            // HLG → ARIB_STD_B67、かつ HDR フラグを立てる
+            vsi.transferCharacteristics = TransferCharacteristics::ARIB_STD_B67;
+            vsi.isHDR = true;
+        } else if (CFStringCompare(transferFuncKey,
+                kCMFormatDescriptionTransferFunction_sRGB,
+                0) == kCFCompareEqualTo) {
+            vsi.transferCharacteristics = TransferCharacteristics::sRGB;
+        }
+        // その他は Unspecified のまま
+    }
+
+    // kCMFormatDescriptionExtension_HDRMetadata_MaxCLL が存在する場合も HDR とみなす
+    CFTypeRef maxCLL = CMFormatDescriptionGetExtension(
+        fmt, CFSTR("HDRMetadata_MaxCLL"));
+    if (maxCLL) {
+        vsi.isHDR = true;
     }
 }
 
@@ -312,6 +381,8 @@ struct Demuxer::Impl {
             if (fds.count > 0) {
                 CMFormatDescriptionRef fmt = (CMFormatDescriptionRef)[fds objectAtIndex:0];
                 fillCodecConfigForVideo(vsi, fmt);
+                // カラースペース・HDR メタデータを VideoStreamInfo に付加する
+                fillColorInfoForVideo(vsi, fmt);
             }
 
             cachedInfo.videoStreams.push_back(vsi);

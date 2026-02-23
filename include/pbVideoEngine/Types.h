@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <memory>
@@ -46,13 +47,16 @@ enum class PixelFormat {
     YUV420P,     ///< 8bit YUV 4:2:0 平面
     YUV422P,     ///< 8bit YUV 4:2:2 平面
     YUV444P,     ///< 8bit YUV 4:4:4 平面
-    YUV420P10LE, ///< 10bit YUV 4:2:0 平面
-    YUV422P10LE, ///< 10bit YUV 4:2:2 平面
+    YUV420P10LE, ///< 10bit YUV 4:2:0 平面 Little Endian (SW処理用)
+    YUV422P10LE, ///< 10bit YUV 4:2:2 平面 Little Endian
     NV12,        ///< 8bit YUV 4:2:0 Semi-planar (HW用)
     NV21,        ///< 8bit YUV 4:2:0 Semi-planar
-    P010LE,      ///< 10bit YUV 4:2:0 Semi-planar (HW用)
+    P010LE,      ///< 10bit YUV 4:2:0 Semi-planar Little Endian (macOS/Windows HW出力)
+    // P010 は P010LE の別名（macOS VideoToolboxは kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange）
+    P010 = P010LE,
     BGRA,        ///< 8bit BGRA
     RGBA,        ///< 8bit RGBA
+    BGRA64,      ///< 16bit BGRA（各チャンネル16bit、Compositor内部高精度処理用）
     // HWサーフェス
     VIDEOTOOLBOX,  ///< macOS VideoToolbox HWフレーム
     D3D11,         ///< Windows D3D11 HWフレーム
@@ -140,9 +144,11 @@ enum class HwAccelType {
 
 /// 各OS実装を共通APIで切り替えるためのバックエンド選択ポリシー
 enum class BackendPolicy {
-    Auto = 0,     ///< OSネイティブを優先（プラットフォーム自動選択）
-    NativeOnly,   ///< OSネイティブ実装のみを使用（FFmpegフォールバック禁止）
-    FfmpegOnly,   ///< 予約（現バージョンでは使用不可）
+    Auto = 0,    ///< OS ネイティブ API を自動選択（推奨）
+    NativeOnly,  ///< macOS = VideoToolbox + AVFoundation、Windows = Media Foundation のみ使用
+    // FfmpegOnly は現バージョンでは使用不可。将来バージョンで削除予定。
+    // 使用した場合の動作は未定義。
+    FfmpegOnly [[deprecated("FfmpegOnly は現バージョンでサポートされていません。Auto または NativeOnly を使用してください。")]],
 };
 
 // ============================================================
@@ -196,6 +202,93 @@ struct AudioFrame {
 };
 
 // ============================================================
+// カラースペース・HDR
+// ============================================================
+
+/// 色空間の原色（ITU-T H.273準拠）
+enum class ColorPrimaries {
+    Unspecified = 0,
+    BT709       = 1,   ///< HDTV (Rec.709)
+    BT470M      = 4,   ///< アナログNTSC
+    BT470BG     = 5,   ///< アナログPAL/SECAM
+    SMPTE170M   = 6,   ///< NTSC/SD
+    SMPTE240M   = 7,   ///< 旧SMPTE HD
+    Film        = 8,   ///< フィルム
+    BT2020      = 9,   ///< Ultra HD (Rec.2020)
+    SMPTE428    = 10,  ///< DCDM XYZ
+    SMPTE431    = 11,  ///< DCI P3 (D61)
+    SMPTE432    = 12,  ///< P3 D65 (Display P3)
+};
+
+/// 伝達特性（ガンマ / HLG / PQ）
+enum class TransferCharacteristics {
+    Unspecified  = 0,
+    BT709        = 1,   ///< Rec.709 gamma
+    Gamma22      = 4,   ///< gamma 2.2
+    Gamma28      = 5,   ///< gamma 2.8
+    SMPTE170M    = 6,   ///< SMPTE 170M
+    SMPTE240M    = 7,   ///< SMPTE 240M
+    Linear       = 8,   ///< リニア
+    Log100       = 9,   ///< log 100:1
+    Log316       = 10,  ///< log 316.23:1
+    IEC61966     = 11,  ///< IEC 61966-2-4
+    BT1361E      = 12,  ///< BT.1361 extended
+    sRGB         = 13,  ///< sRGB / IEC 61966-2-1
+    BT2020_10    = 14,  ///< BT.2020 10bit
+    BT2020_12    = 15,  ///< BT.2020 12bit
+    SMPTE2084    = 16,  ///< PQ (HDR10 / Dolby Vision)
+    SMPTE428     = 17,  ///< DCDM
+    ARIB_STD_B67 = 18,  ///< HLG (Hybrid Log-Gamma)
+};
+
+// ============================================================
+// 色空間変換
+// ============================================================
+
+/// 出力色空間変換モード
+enum class ColorSpaceConversion {
+    None,            ///< 変換なし（ソースのまま出力）
+    Auto,            ///< 自動（エンジンが最適な変換を選択）
+    HDRtoSDR_Rec709, ///< HDR(PQ/HLG) → SDR BT.709 トーンマッピング
+    BT2020_to_BT709, ///< BT.2020 → BT.709 ガンマ変換（SDR→SDR）
+    HLG_to_SDR,      ///< HLG → SDR 線形変換
+    PQ_to_SDR,       ///< PQ(ST2084) → SDR トーンマッピング
+};
+
+// ============================================================
+// プレビュー品質モード
+// ============================================================
+
+/// プレビュー品質モード（高負荷時の解像度スケール）
+/// decodeNextFrame() / seekToPts() 等で返す VideoFrame の解像度に影響する。
+/// exportRange() / exportTimeline() には影響しない（常にフル解像度でエンコード）。
+enum class PreviewQuality {
+    Full,       ///< フル解像度（デフォルト）
+    Half,       ///< 1/2 解像度（幅・高さ各 1/2、面積 1/4）
+    Quarter,    ///< 1/4 解像度（幅・高さ各 1/4、面積 1/16）
+    Thumbnail,  ///< サムネイルサイズ（幅・高さ各 1/8）
+};
+
+// ============================================================
+// コンポジタ Tier（GPU / CPU 選択）
+// ============================================================
+
+/// コンポジタ実装 Tier
+enum class CompositorTier {
+    CpuFallback,  ///< CPU コンポジタ（現行、全環境対応）
+    GpuMetal,     ///< Metal GPU コンポジタ（macOS 10.14+ / Apple Silicon）
+    GpuD3D11,     ///< D3D11 GPU コンポジタ（Windows 10+、将来対応予定）
+};
+
+/// HDR → SDR トーンマッピング設定
+struct ToneMappingParams {
+    float maxDisplayLuminance  = 100.0f;   ///< 出力ディスプレイ輝度 (nits)
+    float hdrMaxContentLight   = 1000.0f;  ///< HDRコンテンツ最大輝度 (nits)
+    float hdrMaxFrameAvgLight  = 400.0f;   ///< HDRコンテンツ平均輝度 (nits)
+    bool  useSdrBoost          = false;    ///< SDR側のブースト（0〜1で出力輝度を上げる）
+};
+
+// ============================================================
 // StreamInfo
 // ============================================================
 
@@ -212,6 +305,9 @@ struct VideoStreamInfo {
     int64_t bitrate = 0;         ///< [bps]
     PixelFormat pixelFormat = PixelFormat::None;
     bool isVFR = false;          ///< 可変フレームレートか
+    ColorPrimaries        colorPrimaries        = ColorPrimaries::Unspecified;   ///< 色空間原色
+    TransferCharacteristics transferCharacteristics = TransferCharacteristics::Unspecified; ///< 伝達特性
+    bool                  isHDR                 = false;         ///< HDRコンテンツか（PQ/HLG検出時にtrue）
     std::string codecName;       ///< コーデック識別名
     std::string profile;         ///< コーデックプロファイル（例: "High"）
     std::vector<uint8_t> codecConfig;   ///< avcC/hvcC等のコーデック設定データ（コンテナ由来）
@@ -250,6 +346,160 @@ struct StreamInfo {
 
     bool hasVideo() const { return !videoStreams.empty(); }
     bool hasAudio() const { return !audioStreams.empty(); }
+};
+
+// ============================================================
+// タイムコード (SMPTE)
+// ============================================================
+
+/// SMPTEタイムコード
+struct Timecode {
+    int hours   = 0;
+    int minutes = 0;
+    int seconds = 0;
+    int frames  = 0;
+    bool dropFrame = false;  ///< ドロップフレーム (29.97fps 用)
+
+    bool isValid() const {
+        return hours >= 0 && hours < 24
+            && minutes >= 0 && minutes < 60
+            && seconds >= 0 && seconds < 60
+            && frames >= 0;
+    }
+};
+
+/**
+ * @brief seekToPtsAccurate() の精度・性能制御オプション
+ *
+ * デフォルト値で通常用途（サムネイル生成・カット点確定）に最適化されている。
+ * エクスポートや高精度フレーム取得など特殊要件がある場合に調整する。
+ */
+struct SeekOptions {
+    /// GOP内を最大何フレームまでデコードするか（-1 = 制限なし）
+    /// 制限を超えた場合は最近傍フレームを返す（requireExactMatch=true なら無効フレーム）
+    int maxDecodeFrames = -1;
+
+    /// GOP内デコードの最大時間制限 [秒]（デフォルト: 2.0）
+    /// この時間を超えた場合は最近傍フレームを返す
+    double maxDecodeSeconds = 2.0;
+
+    /// true の場合: 目的PTS に完全一致（tolerance以内）したフレームのみ返す
+    /// 見つからなければ isValid() == false のフレームを返す
+    /// false の場合: 最近傍フレームを返す（デフォルト、後方互換）
+    bool requireExactMatch = false;
+};
+
+/// PTSをSMPTEタイムコードに変換
+inline Timecode ptsToTimecode(int64_t pts, const TimeBase& tb, const TimeBase& fps) {
+    if (fps.num <= 0 || fps.den <= 0) return {};
+    double sec   = ptsToSeconds(pts, tb);
+    if (sec < 0.0) sec = 0.0;
+    double fpsVal = static_cast<double>(fps.num) / fps.den;
+
+    // ドロップフレーム判定 (29.97 or 59.94)
+    bool df = false;
+    int nominalFps = static_cast<int>(fpsVal + 0.5);
+    if ((nominalFps == 30 && fps.num == 30000 && fps.den == 1001) ||
+        (nominalFps == 60 && fps.num == 60000 && fps.den == 1001)) {
+        df = true;
+    }
+
+    int totalFrames;
+    if (df && nominalFps == 30) {
+        // SMPTE 29.97 ドロップフレーム計算
+        int d = static_cast<int>(sec * 30000.0 / 1001.0);
+        int dropFrames = 2;
+        int framesPerMin = 30 * 60 - dropFrames;
+        int framesPer10Min = 30 * 60 * 10 - dropFrames * 9;
+        int D = d / framesPer10Min;
+        int M = (d % framesPer10Min);
+        int adj = dropFrames * 9 * D + dropFrames * ((M - dropFrames) / framesPerMin);
+        totalFrames = d + adj;
+    } else {
+        totalFrames = static_cast<int>(sec * fpsVal + 0.5);
+    }
+
+    Timecode tc;
+    tc.dropFrame = df;
+    int fps_i = nominalFps > 0 ? nominalFps : 30;
+    tc.frames  = totalFrames % fps_i;
+    int totSec = totalFrames / fps_i;
+    tc.seconds = totSec % 60;
+    int totMin = totSec / 60;
+    tc.minutes = totMin % 60;
+    tc.hours   = totMin / 60;
+    return tc;
+}
+
+/// SMPTEタイムコードをPTSに変換
+inline int64_t timecodeToPts(const Timecode& tc, const TimeBase& tb, const TimeBase& fps) {
+    if (fps.num <= 0 || fps.den <= 0) return 0;
+    double fpsVal = static_cast<double>(fps.num) / fps.den;
+    int nominalFps = static_cast<int>(fpsVal + 0.5);
+    if (nominalFps <= 0) nominalFps = 30;
+
+    int totalFrames = tc.frames
+        + tc.seconds * nominalFps
+        + tc.minutes * 60 * nominalFps
+        + tc.hours   * 3600 * nominalFps;
+
+    if (tc.dropFrame && nominalFps == 30) {
+        int dropFrames = 2;
+        int d = tc.minutes + tc.hours * 60;
+        int dropped = dropFrames * (d - d / 10);
+        totalFrames -= dropped;
+    }
+
+    double sec = static_cast<double>(totalFrames) / fpsVal;
+    return secondsToPts(sec, tb);
+}
+
+/// タイムコードを "HH:MM:SS:FF" 文字列に変換
+inline std::string timecodeToString(const Timecode& tc) {
+    char buf[20];
+    char sep = tc.dropFrame ? ';' : ':';
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d%c%02d",
+        tc.hours, tc.minutes, tc.seconds, sep, tc.frames);
+    return std::string(buf);
+}
+
+// ============================================================
+// フレーム番号ユーティリティ
+// ============================================================
+
+/// フレーム番号をPTSに変換（CFR専用）
+inline int64_t frameNumberToPts(int64_t frameNumber, const TimeBase& tb, const TimeBase& fps) {
+    if (fps.num <= 0 || fps.den <= 0) return 0;
+    // 1フレームのPTS長 = tb.den * fps.den / (tb.num * fps.num)
+    double frameDurationSec = static_cast<double>(fps.den) / fps.num;
+    return secondsToPts(frameNumber * frameDurationSec, tb);
+}
+
+/// PTSをフレーム番号に変換（CFR専用）
+inline int64_t ptsToFrameNumber(int64_t pts, const TimeBase& tb, const TimeBase& fps) {
+    if (fps.num <= 0 || fps.den <= 0) return 0;
+    double sec = ptsToSeconds(pts, tb);
+    double fpsVal = static_cast<double>(fps.num) / fps.den;
+    return static_cast<int64_t>(sec * fpsVal + 0.5);
+}
+
+// ============================================================
+// 音声ピーク（波形表示用）
+// ============================================================
+
+/// 音声ピークデータ（DAW波形表示用）
+struct AudioPeakData {
+    int channels = 0;            ///< チャンネル数
+    int numBands = 0;            ///< バンド数（時間軸分割数）
+    double startSec = 0.0;       ///< 解析開始時刻[秒]
+    double endSec   = 0.0;       ///< 解析終了時刻[秒]
+
+    /// ピーク値 [channels][numBands] — 正規化済み 0.0〜1.0
+    std::vector<std::vector<float>> peak;
+    /// RMS値 [channels][numBands] — 正規化済み 0.0〜1.0
+    std::vector<std::vector<float>> rms;
+
+    bool isValid() const { return channels > 0 && numBands > 0 && !peak.empty(); }
 };
 
 // ============================================================
@@ -349,10 +599,30 @@ enum class PbveError {
     EndOfStream,
     IoError,
     Unknown,
+    HwDecoderUnavailable,  ///< HWデコーダー非対応（SWフォールバック済み）
+    SwFallbackUsed,        ///< SWフォールバックで動作中
+    ExportCancelled,       ///< エクスポートがキャンセルされた
+    NotSupported,          ///< この操作は現バージョンでサポートされていません
 };
 
 /// エラーを文字列に変換
 const char* errorToString(PbveError err);
+
+// ============================================================
+// マルチトラック音声ミキサー関連型
+// ============================================================
+
+/// 音声トラックのミックス設定（1トラック分）
+struct AudioTrackMixSettings {
+    int   trackIndex = 0;     ///< 音声トラックインデックス（0始まり）
+    float volume     = 1.0f;  ///< ボリューム倍率 (0.0=無音, 1.0=原音, 2.0=約+6dB)
+    float pan        = 0.0f;  ///< パン (-1.0=左端, 0.0=中央, 1.0=右端)
+    bool  muted      = false; ///< ミュート（trueの場合このトラックの出力を0にする）
+    bool  solo       = false; ///< ソロ（trueのトラックが1つでもあれば、そのトラックのみ出力）
+};
+
+/// ミキシング後の AudioFrame を受け取るコールバック型
+using MixedAudioCallback = std::function<void(const AudioFrame& mixedFrame)>;
 
 // ============================================================
 // コールバック型

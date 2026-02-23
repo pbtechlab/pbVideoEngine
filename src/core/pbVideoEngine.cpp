@@ -14,11 +14,21 @@
 #include "pbVideoEngine/Decoder.h"
 #include "pbVideoEngine/Encoder.h"
 #include "pbVideoEngine/AudioProcessor.h"
+#include "pbVideoEngine/WSOLAProcessor.h"
 #include "pbVideoEngine/FilterGraph.h"
 #include "pbVideoEngine/TimelineController.h"
 #include "pbVideoEngine/SeekPlanner.h"
 #include "pbVideoEngine/FrameCache.h"
 #include "pbVideoEngine/HwAccelManager.h"
+#include "pbVideoEngine/Timeline.h"
+#include "pbVideoEngine/Compositor.h"
+#include "pbVideoEngine/KeyframeEngine.h"
+#include "pbVideoEngine/EditCommand.h"
+#include "pbVideoEngine/XmlEdlExporter.h"
+#include "pbVideoEngine/LatencyCompensator.h"
+#include "pbVideoEngine/PlaybackController.h"
+#include "pbVideoEngine/AsyncAudioPeak.h"
+#include "pbVideoEngine/BackgroundExporter.h"
 #include "providers/ProviderFactory.h"
 
 #include <sstream>
@@ -26,24 +36,145 @@
 #include <thread>
 #include <atomic>
 #include <cstring>
+#include <cmath>
+#include <map>
 #include <algorithm>
 
 namespace pbve {
+
+// ============================================================
+// 色空間変換ヘルパー関数（ファイルスコープ・無名）
+// decodeNextFrame() から呼ばれるため、Impl より前に定義する
+// ============================================================
+
+/// HLG (Hybrid Log-Gamma) → リニア光量 (0..1 正規化)
+/// ARIB STD-B67 の伝達関数に基づく
+static float hlgToLinear(float e) {
+    const float a = 0.17883277f;  // HLG 係数 a
+    const float b = 0.28466892f;  // HLG 係数 b
+    const float c = 0.55991073f;  // HLG 係数 c
+    if (e < 0.5f) {
+        // 下側は二乗特性
+        return (e * e) / 3.0f;
+    }
+    // 上側は指数特性
+    return (std::exp((e - c) / a) + b) / 12.0f;
+}
+
+/// PQ (ST 2084 / HDR10) → リニア輝度 (nits)
+/// SMPTE ST 2084 の逆伝達関数に基づく
+static float pqToNits(float e) {
+    const float m1 = 2610.0f / 16384.0f;   // PQ 係数 m1
+    const float m2 = 2523.0f / 32.0f;      // PQ 係数 m2
+    const float c1 = 107.0f  / 128.0f;     // PQ 係数 c1
+    const float c2 = 2413.0f / 128.0f;     // PQ 係数 c2
+    const float c3 = 2392.0f / 128.0f;     // PQ 係数 c3
+    float ep  = std::pow(std::max(e, 0.0f), 1.0f / m2);
+    float num = std::max(ep - c1, 0.0f);
+    float den = c2 - c3 * ep;
+    if (den <= 0.0f) return 0.0f;
+    // 最大輝度 10000 nits を乗じてnitsに変換
+    return std::pow(num / den, 1.0f / m1) * 10000.0f;
+}
+
+/// Reinhard トーンマッピング: nits → 0..1 SDR 正規化
+/// シンプルで汎用的な輝度圧縮アルゴリズム
+static float reinhardToneMap(float nits, float maxNits) {
+    if (maxNits <= 0.0f) return 0.0f;
+    float l = nits / maxNits;
+    return l / (1.0f + l);
+}
+
+/// sRGB 線形 → ガンマ符号化 (IEC 61966-2-1)
+static float linearToSrgb(float linear) {
+    if (linear <= 0.0031308f) {
+        return 12.92f * linear;
+    }
+    return 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+}
+
+/**
+ * @brief RGBAバッファにソフトウェアトーンマッピングを適用する（インプレース変換）
+ *
+ * HDR信号（PQ/HLG）のRGBAフレームに対してReinhardトーンマッピングを適用し、
+ * SDR出力に変換する。NV12等のYUV系フォーマットは対象外。
+ *
+ * @param rgba   RGBAデータ（インプレース変換）
+ * @param width  フレーム幅
+ * @param height フレーム高さ
+ * @param tc     伝達特性（PQ / HLG を判定するために使用）
+ * @param params トーンマッピングパラメータ
+ */
+static void applyToneMappingToRGBA(uint8_t* rgba, int width, int height,
+                                    TransferCharacteristics tc,
+                                    const ToneMappingParams& params)
+{
+    const int numPixels = width * height;
+    const float maxNits = params.hdrMaxContentLight;
+
+    for (int i = 0; i < numPixels; ++i) {
+        // 8bit を 0..1 に正規化する
+        float r = rgba[i * 4 + 0] / 255.0f;
+        float g = rgba[i * 4 + 1] / 255.0f;
+        float b = rgba[i * 4 + 2] / 255.0f;
+
+        float rMapped = r, gMapped = g, bMapped = b;
+
+        if (tc == TransferCharacteristics::ARIB_STD_B67) {
+            // HLG: 信号値 → リニア光量 → 輝度スケール → sRGB
+            float rLin = hlgToLinear(r) * 1000.0f;  // HLG は 1000 nits 基準
+            float gLin = hlgToLinear(g) * 1000.0f;
+            float bLin = hlgToLinear(b) * 1000.0f;
+            rMapped = linearToSrgb(std::min(reinhardToneMap(rLin, maxNits), 1.0f));
+            gMapped = linearToSrgb(std::min(reinhardToneMap(gLin, maxNits), 1.0f));
+            bMapped = linearToSrgb(std::min(reinhardToneMap(bLin, maxNits), 1.0f));
+        } else if (tc == TransferCharacteristics::SMPTE2084) {
+            // PQ (ST 2084): 信号値 → nits → Reinhard → sRGB
+            float rNits = pqToNits(r);
+            float gNits = pqToNits(g);
+            float bNits = pqToNits(b);
+            rMapped = linearToSrgb(std::min(reinhardToneMap(rNits, maxNits), 1.0f));
+            gMapped = linearToSrgb(std::min(reinhardToneMap(gNits, maxNits), 1.0f));
+            bMapped = linearToSrgb(std::min(reinhardToneMap(bNits, maxNits), 1.0f));
+        }
+        // 上記以外の伝達特性は変換をスキップ（既にSDR想定）
+
+        // 0..255 にクランプして書き戻す
+        rgba[i * 4 + 0] = static_cast<uint8_t>(std::clamp(rMapped * 255.0f, 0.0f, 255.0f));
+        rgba[i * 4 + 1] = static_cast<uint8_t>(std::clamp(gMapped * 255.0f, 0.0f, 255.0f));
+        rgba[i * 4 + 2] = static_cast<uint8_t>(std::clamp(bMapped * 255.0f, 0.0f, 255.0f));
+        // アルファチャンネルは変更しない
+    }
+}
 
 // ============================================================
 // Impl（PImplパターン）
 // ============================================================
 
 struct pbVideoEngine::Impl {
-    // 内部コンポーネント
-    std::unique_ptr<Demuxer>           demuxer;
-    std::unique_ptr<VideoDecoder>      videoDecoder;
-    std::unique_ptr<AudioDecoder>      audioDecoder;
-    std::unique_ptr<AudioProcessor>    audioProcessor;
-    std::unique_ptr<FilterGraph>       filterGraph;
+    // 内部コンポーネント（コア）
+    std::unique_ptr<Demuxer>            demuxer;
+    std::unique_ptr<VideoDecoder>       videoDecoder;
+    std::unique_ptr<AudioDecoder>       audioDecoder;
+    std::unique_ptr<AudioProcessor>     audioProcessor;
+    std::unique_ptr<FilterGraph>        filterGraph;
     std::unique_ptr<TimelineController> timeline;
-    std::unique_ptr<FrameCache>        frameCache;
-    std::unique_ptr<HwAccelManager>    hwAccelMgr;
+    std::unique_ptr<FrameCache>         frameCache;
+    std::unique_ptr<HwAccelManager>     hwAccelMgr;
+
+    // フェーズ2: 編集エンジンコンポーネント
+    std::unique_ptr<EditTimeline>       editTimeline;
+    std::unique_ptr<CompositorEngine>   compositor;
+    std::unique_ptr<KeyframeEngine>     keyframeEngine;
+    std::unique_ptr<EditHistory>        editHistory;
+    std::unique_ptr<XmlEdlExporter>     xmlEdlExporter;
+
+    // Round2: 拡張コンポーネント
+    std::unique_ptr<LatencyCompensator>      latencyCompensator;
+    std::unique_ptr<PlaybackController>      playbackController;
+    std::unique_ptr<AsyncAudioPeakAnalyzer>  asyncPeakAnalyzer;
+    std::unique_ptr<BackgroundExporter>      backgroundExporter;
+    std::string currentFilePath;  ///< 現在開いているファイルパス（非同期解析に使用）
 
     // 状態
     bool isOpen = false;
@@ -60,13 +191,53 @@ struct pbVideoEngine::Impl {
     double slowRatio = 1.0;
     std::vector<pbVideoEngine::TitleOverlay> overlays;
 
-    // マルチスレッド
-    mutable std::mutex mutex;
+    // 色空間変換設定
+    ColorSpaceConversion colorSpaceMode{ColorSpaceConversion::Auto};  ///< 色空間変換モード
+    ToneMappingParams    toneMappingParams{};                          ///< トーンマッピングパラメータ
 
-    // ログ出力
+    // プレビュー品質設定（高負荷時の解像度スケール）
+    PreviewQuality previewQuality{PreviewQuality::Full};  ///< 現在のプレビュー品質モード
+    float          previewScale{1.0f};                    ///< プレビュー解像度スケール (0.125〜1.0)
+    int            compositorFrameInterval{1};             ///< 合成間引き間隔（1〜8）
+
+    // フェーズ1: DAW設定
+    int64_t videoOffsetSamples = 0;  ///< 映像オフセット（サンプル数）
+    bool useProxyMedia = false;      ///< プロキシメディアモード
+    std::map<std::string, std::string> proxyMap;  ///< 元ファイル→プロキシのマップ
+    double lateFrameDropThreshold{0.200};  ///< 遅延フレーム破棄閾値（デフォルト: 200ms）
+
+    // マルチスレッド
+    mutable std::recursive_mutex mutex;
+    int activeAudioStreamIndex = -1;  ///< アクティブ音声ストリームインデックス（-1=デフォルト）
+
+    // マルチトラックミキサー設定
+    std::map<int, AudioTrackMixSettings> audioTrackMixMap;  ///< トラックインデックス → ミックス設定
+    float masterVolume{1.0f};                               ///< マスターボリューム (0.0〜4.0)
+
+    // ログ出力（logMutex は pbve::mutex とは独立した専用ミューテックス）
+    mutable std::mutex logMutex;    ///< logCallback 専用ミューテックス（pbve::mutex とは独立）
+    std::vector<std::pair<LogLevel, std::string>> pendingLogs; ///< logMutex で保護
+
+    /// pbve::mutex 保持中から呼ぶ（メッセージをキューに積むだけ）
     void log(LogLevel level, const std::string& msg) {
-        if (logCallback) {
-            logCallback(level, msg);
+        std::lock_guard<std::mutex> lk(logMutex);
+        pendingLogs.emplace_back(level, msg);
+    }
+
+    /// pbve::mutex を保持しない状態で呼ぶ（キューを排出してコールバックを呼ぶ）
+    void flushLogs() {
+        std::vector<std::pair<LogLevel, std::string>> toFlush;
+        LogCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(logMutex);
+            if (pendingLogs.empty()) return;
+            toFlush.swap(pendingLogs);
+            cb = logCallback;
+        }
+        if (cb) {
+            for (const auto& [level, msg] : toFlush) {
+                cb(level, msg);
+            }
         }
     }
 
@@ -79,16 +250,61 @@ struct pbVideoEngine::Impl {
 };
 
 // ============================================================
+// PbveGuard - pbve::mutex スコープ保持 + ログ排出 RAII ヘルパー
+//
+// pbve::mutex をスコープで保持し、解放時に pendingLogs を排出する。
+// std::lock_guard の代わりに使うことで、ロック解放後に logCallback を安全に呼べる。
+// Impl の定義が完了した後にここで定義するため、Impl* を安全に参照できる。
+// pbVideoEngine メンバー関数の実装と同じ翻訳単位にあるため、
+// Impl の完全型が可視でアクセス可能。
+// ============================================================
+
+namespace {
+
+/// pbve::mutex をスコープで保持し、解放時に pendingLogs を排出する RAII ヘルパー。
+/// std::lock_guard の代わりに使うことで、ロック解放後に logCallback を安全に呼べる。
+/// Impl の完全型がこのファイルで可視なので、Impl::PbveGuard として定義してメンバー経由で使う。
+struct PbveGuard {
+    std::unique_lock<std::recursive_mutex> lock;
+    std::function<void()>                  flushFn;
+
+    PbveGuard(std::recursive_mutex& mtx, std::function<void()> fn)
+        : lock(mtx), flushFn(std::move(fn)) {}
+
+    ~PbveGuard() {
+        if (lock.owns_lock()) lock.unlock();
+        if (flushFn) flushFn();  // pbve::mutex を保持しない状態でコールバックを呼ぶ
+    }
+};
+
+} // anonymous namespace
+
+// ============================================================
 // pbVideoEngine 実装
 // ============================================================
 
 pbVideoEngine::pbVideoEngine()
     : m_impl(std::make_unique<Impl>())
 {
-    m_impl->demuxer     = std::make_unique<Demuxer>();
-    m_impl->hwAccelMgr  = std::make_unique<HwAccelManager>();
-    m_impl->frameCache  = std::make_unique<FrameCache>(30);
-    m_impl->timeline    = std::make_unique<TimelineController>();
+    // コアコンポーネント初期化
+    m_impl->demuxer         = std::make_unique<Demuxer>();
+    m_impl->hwAccelMgr      = std::make_unique<HwAccelManager>();
+    m_impl->frameCache      = std::make_unique<FrameCache>(30);
+    m_impl->timeline        = std::make_unique<TimelineController>();
+
+    // フェーズ2: 編集エンジンコンポーネント初期化
+    m_impl->editTimeline    = std::make_unique<EditTimeline>();
+    m_impl->compositor      = std::make_unique<CompositorEngine>();
+    m_impl->keyframeEngine  = std::make_unique<KeyframeEngine>();
+    m_impl->editHistory     = std::make_unique<EditHistory>();
+    m_impl->xmlEdlExporter  = std::make_unique<XmlEdlExporter>();
+
+    // Round2: 拡張コンポーネント初期化
+    m_impl->latencyCompensator = std::make_unique<LatencyCompensator>();
+    m_impl->playbackController = std::make_unique<PlaybackController>();
+    m_impl->asyncPeakAnalyzer  = std::make_unique<AsyncAudioPeakAnalyzer>();
+    m_impl->backgroundExporter = std::make_unique<BackgroundExporter>();
+
     setProviderBackendPolicy(m_impl->backendPolicy);
 }
 
@@ -100,6 +316,7 @@ pbVideoEngine::pbVideoEngine(pbVideoEngine&&) noexcept = default;
 pbVideoEngine& pbVideoEngine::operator=(pbVideoEngine&&) noexcept = default;
 
 void pbVideoEngine::setLogCallback(LogCallback cb) {
+    std::lock_guard<std::mutex> lk(m_impl->logMutex);
     m_impl->logCallback = std::move(cb);
 }
 
@@ -114,7 +331,37 @@ void pbVideoEngine::setFrameCacheSize(int maxFrames) {
     }
 }
 
+void pbVideoEngine::invalidateFrameCache() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->frameCache) {
+        m_impl->frameCache->clear();
+    }
+}
+
+double pbVideoEngine::getFrameCacheHitRate() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->frameCache) {
+        return m_impl->frameCache->getHitRate();
+    }
+    return 0.0;
+}
+
 void pbVideoEngine::setBackendPolicy(BackendPolicy policy) {
+    // FfmpegOnly は [[deprecated]] 属性付きのため比較時に警告が出るが、
+    // ここではその警告を意図的に抑制する（検出してエラーを返すための実装）
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (policy == BackendPolicy::FfmpegOnly) {
+#pragma clang diagnostic pop
+        // FfmpegOnly は現バージョンでサポートされていない。
+        // setError を呼ぶが、バックエンドは変更しない（Auto のまま維持）。
+        m_impl->setError(PbveError::NotSupported,
+            "BackendPolicy::FfmpegOnly は現バージョンでサポートされていません。"
+            "Auto または NativeOnly を使用してください。ポリシーは変更されません。");
+        m_impl->flushLogs();
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     m_impl->backendPolicy = policy;
     setProviderBackendPolicy(policy);
 }
@@ -128,17 +375,28 @@ BackendPolicy pbVideoEngine::getBackendPolicy() const {
 // ============================================================
 
 bool pbVideoEngine::open(const std::string& path) {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
 
     if (m_impl->isOpen) {
         close();
     }
 
-    m_impl->log(LogLevel::Info, "Opening: " + path);
+    // プロキシメディアモード: 登録済みプロキシがあれば差し替え
+    std::string effectivePath = path;
+    if (m_impl->useProxyMedia && !m_impl->proxyMap.empty()) {
+        auto it = m_impl->proxyMap.find(path);
+        if (it != m_impl->proxyMap.end()) {
+            effectivePath = it->second;
+            m_impl->log(LogLevel::Info, "ProxyMedia: using proxy " + effectivePath);
+        }
+    }
+
+    m_impl->currentFilePath = path;
+    m_impl->log(LogLevel::Info, "Opening: " + effectivePath);
 
     // 1. デマルチプレクス開始
-    if (!m_impl->demuxer->open(path)) {
-        m_impl->setError(m_impl->demuxer->getLastError(), "Demuxer open failed: " + path);
+    if (!m_impl->demuxer->open(effectivePath)) {
+        m_impl->setError(m_impl->demuxer->getLastError(), "Demuxer open failed: " + effectivePath);
         return false;
     }
 
@@ -205,9 +463,16 @@ bool pbVideoEngine::open(const std::string& path) {
 // ============================================================
 
 void pbVideoEngine::close() {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
 
     if (!m_impl->isOpen) return;
+
+    // 再生中なら停止する
+    if (m_impl->playbackController) { m_impl->playbackController->stop(); }
+    // バックグラウンドエクスポート中なら停止する
+    if (m_impl->backgroundExporter) { m_impl->backgroundExporter->cancel(); }
+    // プリフェッチスレッド停止
+    if (m_impl->frameCache) { m_impl->frameCache->stopPrefetchThread(); }
 
     if (m_impl->audioProcessor) { m_impl->audioProcessor->close(); m_impl->audioProcessor.reset(); }
     if (m_impl->filterGraph)    { m_impl->filterGraph->close();    m_impl->filterGraph.reset(); }
@@ -234,6 +499,7 @@ std::string pbVideoEngine::getLastErrorMessage() const {
 }
 
 StreamInfo pbVideoEngine::getStreamInfo() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     if (!m_impl->isOpen) return {};
     return m_impl->demuxer->getStreamInfo();
 }
@@ -250,6 +516,7 @@ HwAccelType pbVideoEngine::getActiveHwAccel() const {
 // ============================================================
 
 VideoFrame pbVideoEngine::decodeNextFrame() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     if (!m_impl->isOpen || !m_impl->videoDecoder) {
         return {};
     }
@@ -268,6 +535,85 @@ VideoFrame pbVideoEngine::decodeNextFrame() {
         if (pkt.streamIndex == videoIdx) {
             auto frame = m_impl->videoDecoder->sendPacketAndReceiveFrame(pkt);
             if (frame.isValid()) {
+                // 色空間変換: RGBA フォーマットのみソフトウェアトーンマッピングを適用する
+                // NV12等のYUV系フォーマットは色空間情報タグ付与のみで変換はスキップ
+                const ColorSpaceConversion csMode = m_impl->colorSpaceMode;
+                if (csMode != ColorSpaceConversion::None
+                    && frame.format == PixelFormat::RGBA
+                    && !frame.data.empty() && frame.data[0] != nullptr)
+                {
+                    // Auto モードの場合はソースが HDR の時だけ変換する
+                    bool doConvert = false;
+                    TransferCharacteristics tc = TransferCharacteristics::Unspecified;
+                    if (m_impl->demuxer) {
+                        const auto& sInfo = m_impl->demuxer->getStreamInfo();
+                        if (!sInfo.videoStreams.empty()) {
+                            tc = sInfo.videoStreams[0].transferCharacteristics;
+                            const bool srcIsHdr = sInfo.videoStreams[0].isHDR;
+                            if (csMode == ColorSpaceConversion::Auto) {
+                                doConvert = srcIsHdr;
+                            } else {
+                                doConvert = true;
+                                // モード別に伝達特性を上書きする
+                                if (csMode == ColorSpaceConversion::HLG_to_SDR) {
+                                    tc = TransferCharacteristics::ARIB_STD_B67;
+                                } else if (csMode == ColorSpaceConversion::PQ_to_SDR) {
+                                    tc = TransferCharacteristics::SMPTE2084;
+                                }
+                                // HDRtoSDR_Rec709 / BT2020_to_BT709 はソースのtcをそのまま使う
+                            }
+                        }
+                    }
+                    if (doConvert) {
+                        applyToneMappingToRGBA(
+                            frame.data[0], frame.width, frame.height,
+                            tc, m_impl->toneMappingParams);
+                    }
+                }
+
+                // プレビュースケール適用（RGBA フレームのみ最近傍サンプリングでリサイズ）
+                // previewScale == 1.0f の場合はスキップ（パフォーマンス最優先）
+                if (m_impl->previewScale < 1.0f
+                    && frame.format == PixelFormat::RGBA
+                    && !frame.data.empty() && frame.data[0] != nullptr)
+                {
+                    const int srcW = frame.width;
+                    const int srcH = frame.height;
+                    const int dstW = std::max(2, static_cast<int>(srcW * m_impl->previewScale));
+                    const int dstH = std::max(2, static_cast<int>(srcH * m_impl->previewScale));
+
+                    // リサイズ済みピクセルデータを新しい vector に格納する
+                    // hwFrameRef で lifetime を管理し、data[0] をそのポインタに更新する
+                    auto resizedBuf = std::make_shared<std::vector<uint8_t>>(
+                        static_cast<size_t>(dstW * dstH * 4));
+                    const uint8_t* src = frame.data[0];
+                    uint8_t*       dst = resizedBuf->data();
+
+                    // 最近傍サンプリングによる縮小（シンプル・低レイテンシ優先）
+                    for (int y = 0; y < dstH; ++y) {
+                        const int sy = y * srcH / dstH;
+                        for (int x = 0; x < dstW; ++x) {
+                            const int sx = x * srcW / dstW;
+                            const int si = (sy * srcW + sx) * 4;
+                            const int di = (y * dstW + x) * 4;
+                            dst[di + 0] = src[si + 0];
+                            dst[di + 1] = src[si + 1];
+                            dst[di + 2] = src[si + 2];
+                            dst[di + 3] = src[si + 3];
+                        }
+                    }
+
+                    // hwFrameRef でリサイズバッファの所有権を保持し、
+                    // data[0] をその先頭ポインタに差し替える
+                    frame.hwFrameRef = resizedBuf;
+                    frame.data.resize(1);
+                    frame.data[0] = dst;
+                    frame.linesize.resize(1);
+                    frame.linesize[0] = dstW * 4;
+                    frame.width  = dstW;
+                    frame.height = dstH;
+                }
+
                 m_impl->frameCache->put(frame);
                 return frame;
             }
@@ -288,6 +634,7 @@ VideoFrame pbVideoEngine::decodeNextFrame() {
 // ============================================================
 
 VideoFrame pbVideoEngine::seekToPts(int64_t pts) {
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
     if (!m_impl->isOpen) return {};
 
     auto info = m_impl->demuxer->getStreamInfo();
@@ -341,10 +688,255 @@ VideoFrame pbVideoEngine::seekToSeconds(double seconds) {
 }
 
 // ============================================================
+// seekToPtsAccurate - 正確フレームシーク（編集用途向け）
+// ============================================================
+
+// SeekOptions 付き内部実装（新実装）
+VideoFrame pbVideoEngine::seekToPtsAccurate(int64_t pts, const SeekOptions& options) {
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
+    if (!m_impl->isOpen) return {};
+
+    auto info = m_impl->demuxer->getStreamInfo();
+    if (info.videoStreams.empty()) return {};
+    const auto& vInfo = info.videoStreams[0];
+    const int videoIdx = info.defaultVideoStreamIndex;
+    if (videoIdx < 0) return {};
+
+    int64_t frameDurationPts = 0;
+    if (vInfo.frameRate.num > 0 && vInfo.frameRate.den > 0) {
+        frameDurationPts = secondsToPts(
+            static_cast<double>(vInfo.frameRate.den) / vInfo.frameRate.num,
+            vInfo.timeBase);
+    }
+    const int64_t tolerance = frameDurationPts > 0 ? frameDurationPts : 1;
+
+    const int64_t keyframePts = m_impl->timeline->resolveSeekKeyframePts(pts);
+    const auto seekPlan = planVideoSeek(pts, keyframePts, frameDurationPts);
+
+    m_impl->log(LogLevel::Debug,
+        "AccurateSeek to PTS: " + std::to_string(pts)
+        + " (keyframe PTS: " + std::to_string(keyframePts) + ")");
+
+    if (!m_impl->demuxer->seekToPts(videoIdx, seekPlan.demuxSeekPts)) {
+        m_impl->setError(PbveError::SeekFailed,
+            "AccurateSeek: demuxer seek failed at PTS=" + std::to_string(pts));
+        return {};
+    }
+
+    m_impl->videoDecoder->flush();
+    if (m_impl->audioDecoder) m_impl->audioDecoder->flush();
+    m_impl->frameCache->evictBefore(pts);
+    m_impl->timeline->onSeek(pts);
+
+    VideoFrame lastFrame;
+
+    // options から maxScanPts を計算（SeekOptions.maxDecodeSeconds を使用）
+    const double maxSec = (options.maxDecodeSeconds > 0.0) ? options.maxDecodeSeconds : 2.0;
+    const int64_t maxScanPts = pts + secondsToPts(maxSec, vInfo.timeBase);
+
+    // options.maxDecodeFrames のカウンタ
+    int decodedFrames = 0;
+
+    while (true) {
+        auto pkt = m_impl->demuxer->readNextPacket();
+        if (!pkt.isValid()) {
+            auto drainFrame = m_impl->videoDecoder->drain();
+            if (drainFrame.isValid()) {
+                m_impl->frameCache->put(drainFrame);
+                if (drainFrame.pts >= pts - tolerance) {
+                    if (options.requireExactMatch
+                        && std::abs(drainFrame.pts - pts) > tolerance) {
+                        return {}; // 不一致: 無効フレームを返す
+                    }
+                    return drainFrame;
+                }
+                lastFrame = drainFrame;
+            }
+            if (options.requireExactMatch) return {}; // EOS で一致なし
+            return lastFrame.isValid() ? lastFrame : drainFrame;
+        }
+
+        if (pkt.streamIndex == videoIdx) {
+            auto frame = m_impl->videoDecoder->sendPacketAndReceiveFrame(pkt);
+            if (frame.isValid()) {
+                m_impl->frameCache->put(frame);
+                ++decodedFrames;
+
+                if (frame.pts >= pts - tolerance) {
+                    if (options.requireExactMatch
+                        && std::abs(frame.pts - pts) > tolerance) {
+                        return {}; // 不一致: 無効フレームを返す
+                    }
+                    return frame;
+                }
+
+                lastFrame = frame;
+
+                // maxDecodeFrames チェック
+                if (options.maxDecodeFrames > 0
+                    && decodedFrames >= options.maxDecodeFrames) {
+                    m_impl->log(LogLevel::Warning,
+                        "AccurateSeek: maxDecodeFrames reached, returning best frame");
+                    if (options.requireExactMatch) return {};
+                    return lastFrame;
+                }
+
+                // maxScanPts チェック
+                if (frame.pts > maxScanPts) {
+                    m_impl->log(LogLevel::Warning,
+                        "AccurateSeek: scan exceeded max PTS, returning best frame");
+                    if (options.requireExactMatch) return {};
+                    return lastFrame;
+                }
+            }
+        } else if (pkt.streamIndex == info.defaultAudioStreamIndex) {
+            // 音声パケットも処理してマスタークロックを更新する
+            if (m_impl->audioDecoder) {
+                auto aFrame = m_impl->audioDecoder->sendPacketAndReceiveFrame(pkt);
+                if (aFrame.isValid() && m_impl->audioProcessor) {
+                    m_impl->timeline->updateMasterClock(aFrame.presentationTimeSec());
+                }
+            }
+        }
+    }
+}
+
+// 後方互換ラッパー（既存のオプションなし版）
+VideoFrame pbVideoEngine::seekToPtsAccurate(int64_t pts) {
+    return seekToPtsAccurate(pts, SeekOptions{});
+}
+
+// 秒版（SeekOptions あり）
+VideoFrame pbVideoEngine::seekToSecondsAccurate(double seconds, const SeekOptions& options) {
+    auto info = getStreamInfo();
+    if (info.videoStreams.empty()) return {};
+    int64_t pts = secondsToPts(seconds, info.videoStreams[0].timeBase);
+    return seekToPtsAccurate(pts, options);
+}
+
+// 秒版（後方互換ラッパー）
+VideoFrame pbVideoEngine::seekToSecondsAccurate(double seconds) {
+    return seekToSecondsAccurate(seconds, SeekOptions{});
+}
+
+// ============================================================
+// プレビュー品質・高負荷対策 API 実装
+// ============================================================
+
+void pbVideoEngine::setPreviewQuality(PreviewQuality quality) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->previewQuality = quality;
+    // PreviewQuality → previewScale に変換
+    switch (quality) {
+        case PreviewQuality::Full:      m_impl->previewScale = 1.0f;    break;
+        case PreviewQuality::Half:      m_impl->previewScale = 0.5f;    break;
+        case PreviewQuality::Quarter:   m_impl->previewScale = 0.25f;   break;
+        case PreviewQuality::Thumbnail: m_impl->previewScale = 0.125f;  break;
+    }
+}
+
+PreviewQuality pbVideoEngine::getPreviewQuality() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->previewQuality;
+}
+
+void pbVideoEngine::setPreviewScale(float scale) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    // 0.125〜1.0 の範囲にクランプ
+    m_impl->previewScale = std::clamp(scale, 0.125f, 1.0f);
+    // スケール値から最近傍の PreviewQuality に変換
+    if (m_impl->previewScale >= 1.0f)
+        m_impl->previewQuality = PreviewQuality::Full;
+    else if (m_impl->previewScale >= 0.5f)
+        m_impl->previewQuality = PreviewQuality::Half;
+    else if (m_impl->previewScale >= 0.25f)
+        m_impl->previewQuality = PreviewQuality::Quarter;
+    else
+        m_impl->previewQuality = PreviewQuality::Thumbnail;
+}
+
+float pbVideoEngine::getPreviewScale() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->previewScale;
+}
+
+void pbVideoEngine::setCompositorFrameInterval(int interval) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    // 1〜8 の範囲にクランプ
+    m_impl->compositorFrameInterval = std::clamp(interval, 1, 8);
+}
+
+int pbVideoEngine::getCompositorFrameInterval() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->compositorFrameInterval;
+}
+
+// ============================================================
+// 色空間変換 API 実装
+// ============================================================
+
+void pbVideoEngine::setColorSpaceConversion(ColorSpaceConversion mode,
+                                             const ToneMappingParams& params) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->colorSpaceMode = mode;
+    m_impl->toneMappingParams = params;
+}
+
+ColorSpaceConversion pbVideoEngine::getColorSpaceConversion() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->colorSpaceMode;
+}
+
+bool pbVideoEngine::isSourceHDR() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->demuxer) return false;
+    const auto& streams = m_impl->demuxer->getStreamInfo();
+    for (const auto& s : streams.videoStreams) {
+        return s.isHDR;
+    }
+    return false;
+}
+
+std::pair<ColorPrimaries, TransferCharacteristics> pbVideoEngine::getSourceColorInfo() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->demuxer) {
+        return {ColorPrimaries::Unspecified, TransferCharacteristics::Unspecified};
+    }
+    const auto& streams = m_impl->demuxer->getStreamInfo();
+    for (const auto& s : streams.videoStreams) {
+        return {s.colorPrimaries, s.transferCharacteristics};
+    }
+    return {ColorPrimaries::Unspecified, TransferCharacteristics::Unspecified};
+}
+
+PixelFormat pbVideoEngine::getSourcePixelFormat() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    // open() 前は None を返す
+    if (!m_impl->demuxer) return PixelFormat::None;
+    const auto& streams = m_impl->demuxer->getStreamInfo();
+    // 最初の動画ストリームのピクセルフォーマットを返す
+    if (!streams.videoStreams.empty()) {
+        return streams.videoStreams[0].pixelFormat;
+    }
+    return PixelFormat::None;
+}
+
+bool pbVideoEngine::isSource10bit() const {
+    // recursive_mutex を使用しているので getSourcePixelFormat() を安全に呼べる
+    const PixelFormat fmt = getSourcePixelFormat();
+    // P010LE は P010 の別名なので一致で判定できる
+    return (fmt == PixelFormat::P010LE      // P010 / P010LE（10bit Semi-planar）
+         || fmt == PixelFormat::YUV420P10LE // 10bit 平面 YUV 4:2:0
+         || fmt == PixelFormat::YUV422P10LE // 10bit 平面 YUV 4:2:2
+    );
+}
+
+// ============================================================
 // decodeNextAudio
 // ============================================================
 
 AudioFrame pbVideoEngine::decodeNextAudio() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     if (!m_impl->isOpen || !m_impl->audioDecoder) return {};
 
     auto info = m_impl->demuxer->getStreamInfo();
@@ -368,6 +960,7 @@ AudioFrame pbVideoEngine::decodeNextAudio() {
 }
 
 AudioFrame pbVideoEngine::seekAudioToPts(int64_t pts) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     if (!m_impl->isOpen) return {};
 
     auto info = m_impl->demuxer->getStreamInfo();
@@ -526,12 +1119,30 @@ bool pbVideoEngine::exportRange(
             && m_impl->audioDecoder) {
             auto frame = m_impl->audioDecoder->sendPacketAndReceiveFrame(pkt);
             if (frame.isValid()) {
-                auto encoded = aEncoder->encode(frame);
-                if (encoded.isValid()) {
-                    if (!muxer->writePacket(encoded)) {
-                        m_impl->log(LogLevel::Warning,
-                            "Muxer::writePacket failed for audio PTS="
-                            + std::to_string(encoded.pts));
+                // 音声PTSを動画タイムベースに換算（D-1/D-2 境界判定に使用）
+                const int64_t framePtsInVideoTb =
+                    (audioTb.num > 0 && audioTb.den > 0
+                     && videoTb.num > 0 && videoTb.den > 0)
+                    ? static_cast<int64_t>(static_cast<double>(frame.pts)
+                      * audioTb.num / audioTb.den * videoTb.den / videoTb.num)
+                    : frame.pts;
+
+                // D-2: startPts より前の音声フレームはスキップ
+                if (framePtsInVideoTb < startPts) {
+                    // startPts より前の音声フレームを捨てる
+                }
+                // D-1: endPts を超えた音声フレームはdone扱いで早期終了
+                else if (framePtsInVideoTb >= endPts) {
+                    audioDone = true;
+                }
+                else {
+                    auto encoded = aEncoder->encode(frame);
+                    if (encoded.isValid()) {
+                        if (!muxer->writePacket(encoded)) {
+                            m_impl->log(LogLevel::Warning,
+                                "Muxer::writePacket failed for audio PTS="
+                                + std::to_string(encoded.pts));
+                        }
                     }
                 }
             }
@@ -620,7 +1231,7 @@ Thumbnail pbVideoEngine::generateThumbnail(int64_t pts, int width, int height) {
         } else if (frame.format == PixelFormat::NV12
                    && frame.data.size() >= 2
                    && frame.data[0] && frame.data[1]) {
-            // NV12 → RGBA 変換（BT.601 limited range YUV → RGB）
+            // NV12 → RGBA 変換（BT.601 Limited Range YUV → RGB）
             srcRGBA.resize(static_cast<size_t>(frame.width) * frame.height * 4);
             const uint8_t* yPlane  = frame.data[0];
             const uint8_t* uvPlane = frame.data[1];
@@ -642,6 +1253,57 @@ Thumbnail pbVideoEngine::generateThumbnail(int64_t pts, int width, int height) {
                     srcRGBA[idx + 0] = static_cast<uint8_t>(r);
                     srcRGBA[idx + 1] = static_cast<uint8_t>(g);
                     srcRGBA[idx + 2] = static_cast<uint8_t>(b);
+                    srcRGBA[idx + 3] = 255;
+                }
+            }
+            sourceIsRGBA = true;
+        } else if (frame.format == PixelFormat::P010LE
+                   && frame.data.size() >= 2
+                   && frame.data[0] && frame.data[1]) {
+            // P010LE → RGBA 変換（BT.709 Limited Range 10bit YUV Semi-planar → RGB）
+            // P010LE は P010 の別名。macOS VideoToolbox / Windows Media Foundation の
+            // 10bit HW デコード出力形式。上位10bit有効の uint16_t 配列（Little Endian）
+            const int w = frame.width;
+            const int h = frame.height;
+            srcRGBA.resize(static_cast<size_t>(w) * h * 4);
+
+            // バイトストライドを uint16_t 要素数に変換する（各要素は2バイト）
+            const int yStride  = (frame.linesize.empty()    || frame.linesize[0] <= 0) ? w
+                                  : frame.linesize[0] / 2;
+            const int uvStride = (frame.linesize.size() < 2 || frame.linesize[1] <= 0) ? w
+                                  : frame.linesize[1] / 2;
+
+            const uint16_t* yPlane  = reinterpret_cast<const uint16_t*>(frame.data[0]);
+            const uint16_t* uvPlane = reinterpret_cast<const uint16_t*>(frame.data[1]);
+
+            for (int row = 0; row < h; ++row) {
+                for (int col = 0; col < w; ++col) {
+                    // P010LE 上位10bit取得（>> 6 で 16bit → 10bit に変換）
+                    // BT.709 Limited Range Y: [64, 940]
+                    const int Y10  = static_cast<int>(yPlane[row * yStride + col] >> 6);
+                    const int y_val = Y10 - 64;   // Limited Range オフセット除去
+
+                    // UV インターリーブ: 2x2 ブロック共有（U, V 交互配置）
+                    const int uvRow = (row / 2) * uvStride;
+                    const int uvCol = (col / 2) * 2;
+                    const int Cb10 = static_cast<int>(uvPlane[uvRow + uvCol]     >> 6);
+                    const int Cr10 = static_cast<int>(uvPlane[uvRow + uvCol + 1] >> 6);
+                    // BT.709 Limited Range 中心除去（128 << 2 = 512）
+                    const int cb_val = Cb10 - 512;
+                    const int cr_val = Cr10 - 512;
+
+                    // BT.709 YCbCr→RGB 変換（1024倍精度整数演算）
+                    // 係数: 1192≈1.164*1024, 1836≈1.793*1024, 218≈0.213*1024
+                    //       546≈0.533*1024, 2166≈2.112*1024
+                    const int r_raw = 1192 * y_val              + 1836 * cr_val;
+                    const int g_raw = 1192 * y_val -  218 * cb_val -  546 * cr_val;
+                    const int b_raw = 1192 * y_val + 2166 * cb_val;
+
+                    // >> 10 で 8bit 値に正規化（1024倍精度→8bit）
+                    const int idx = (row * w + col) * 4;
+                    srcRGBA[idx + 0] = static_cast<uint8_t>(std::clamp((r_raw + 512) >> 10, 0, 255));
+                    srcRGBA[idx + 1] = static_cast<uint8_t>(std::clamp((g_raw + 512) >> 10, 0, 255));
+                    srcRGBA[idx + 2] = static_cast<uint8_t>(std::clamp((b_raw + 512) >> 10, 0, 255));
                     srcRGBA[idx + 3] = 255;
                 }
             }
@@ -690,7 +1352,24 @@ Thumbnail pbVideoEngine::generateThumbnail(int64_t pts, int width, int height) {
         return thumb;
     }
 
-    m_impl->setError(PbveError::InvalidArgument, "Thumbnail conversion requires RGBA/BGRA frame");
+    // P010LE / NV12: リサイズ不要パスでも変換が必要なフォーマット
+    // Compositor の静的メソッドを利用してフォーマット変換する
+    if ((frame.format == PixelFormat::NV12 || frame.format == PixelFormat::P010LE)
+        && frame.data.size() >= 2 && frame.data[0] && frame.data[1]) {
+        // Compositor の変換メソッドを再利用する（DRY原則）
+        VideoFrame rgbaFrame = (frame.format == PixelFormat::NV12)
+            ? CompositorEngine::nv12ToRgba(frame)
+            : CompositorEngine::p010LeToRgba(frame);
+
+        if (rgbaFrame.isValid() && !rgbaFrame.data.empty() && rgbaFrame.data[0]) {
+            const size_t bytes = thumb.rgbaData.size();
+            std::memcpy(thumb.rgbaData.data(), rgbaFrame.data[0], bytes);
+            return thumb;
+        }
+    }
+
+    m_impl->setError(PbveError::InvalidArgument,
+        "Thumbnail conversion: unsupported pixel format for this frame");
     return {};
 }
 
@@ -723,6 +1402,950 @@ void pbVideoEngine::setSlowPlaybackRatio(double ratio) {
 }
 
 // ============================================================
+// フレーム番号API
+// ============================================================
+
+int64_t pbVideoEngine::getTotalFrameCount() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return 0;
+    auto info = m_impl->demuxer->getStreamInfo();
+    if (info.videoStreams.empty()) return 0;
+    const auto& vs = info.videoStreams[0];
+    if (vs.frameRate.num <= 0 || vs.frameRate.den <= 0) return 0;
+    return ptsToFrameNumber(vs.durationPts, vs.timeBase, vs.frameRate);
+}
+
+VideoFrame pbVideoEngine::decodeFrameAt(int64_t frameNumber) {
+    // フレーム番号をPTSに変換してシーク（CFR前提）
+    auto info = getStreamInfo();
+    if (info.videoStreams.empty()) return {};
+    const auto& vs = info.videoStreams[0];
+    if (vs.frameRate.num <= 0 || vs.frameRate.den <= 0) return {};
+    int64_t pts = frameNumberToPts(frameNumber, vs.timeBase, vs.frameRate);
+    return seekToPts(pts);
+}
+
+// ============================================================
+// タイムコードAPI (SMPTE)
+// ============================================================
+
+Timecode pbVideoEngine::ptsToTimecode(int64_t pts) const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return {};
+    auto info = m_impl->demuxer->getStreamInfo();
+    if (info.videoStreams.empty()) return {};
+    const auto& vs = info.videoStreams[0];
+    if (vs.frameRate.num <= 0 || vs.frameRate.den <= 0) return {};
+    // Types.h の グローバル関数を呼ぶ（名前空間修飾で区別）
+    return ::pbve::ptsToTimecode(pts, vs.timeBase, vs.frameRate);
+}
+
+VideoFrame pbVideoEngine::seekToTimecode(const Timecode& tc) {
+    auto info = getStreamInfo();
+    if (info.videoStreams.empty()) return {};
+    const auto& vs = info.videoStreams[0];
+    if (vs.frameRate.num <= 0 || vs.frameRate.den <= 0) return {};
+    int64_t pts = timecodeToPts(tc, vs.timeBase, vs.frameRate);
+    return seekToPts(pts);
+}
+
+// ============================================================
+// マルチストリーム音声選択
+// ============================================================
+
+void pbVideoEngine::setActiveAudioStreamIndex(int streamIdx) {
+    m_impl->activeAudioStreamIndex = streamIdx;
+}
+
+int pbVideoEngine::getActiveAudioStreamIndex() const {
+    if (m_impl->activeAudioStreamIndex >= 0) {
+        return m_impl->activeAudioStreamIndex;
+    }
+    if (!m_impl->isOpen) return -1;
+    return m_impl->demuxer->getStreamInfo().defaultAudioStreamIndex;
+}
+
+// ============================================================
+// 音声ピーク取得（DAW波形表示用）
+// ============================================================
+
+AudioPeakData pbVideoEngine::getAudioPeaks(double startSec, double endSec, int numBands) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen || !m_impl->audioDecoder) return {};
+
+    auto info = m_impl->demuxer->getStreamInfo();
+    if (info.audioStreams.empty()) return {};
+    const auto& aInfo = info.audioStreams[0];
+
+    if (endSec <= 0.0) endSec = aInfo.durationSec;
+    if (numBands <= 0) numBands = 512;
+    if (startSec >= endSec) return {};
+
+    const double totalSec        = endSec - startSec;
+    const double bandDurationSec = totalSec / numBands;
+
+    AudioPeakData result;
+    result.channels = aInfo.channels;
+    result.numBands = numBands;
+    result.startSec = startSec;
+    result.endSec   = endSec;
+    result.peak.assign(aInfo.channels, std::vector<float>(numBands, 0.0f));
+    result.rms.assign(aInfo.channels, std::vector<float>(numBands, 0.0f));
+
+    // RMS計算用サンプル数カウント
+    std::vector<std::vector<int>> sampleCount(aInfo.channels, std::vector<int>(numBands, 0));
+
+    // 音声シーク
+    const TimeBase videoTb = info.videoStreams.empty() ? aInfo.timeBase : info.videoStreams[0].timeBase;
+    seekAudioToPts(secondsToPts(startSec, videoTb));
+
+    // デコードループ: 全範囲の音声フレームを処理
+    while (true) {
+        auto frame = decodeNextAudio();
+        if (!frame.isValid()) break;
+
+        const double frameSec = frame.presentationTimeSec();
+        if (frameSec >= endSec) break;
+
+        const int numSamples = frame.numSamples;
+        const int channels   = std::min(frame.channels, aInfo.channels);
+        const double sampleDt = (frame.sampleRate > 0) ? 1.0 / frame.sampleRate : 0.0;
+
+        for (int s = 0; s < numSamples; ++s) {
+            const double t = frameSec + s * sampleDt;
+            if (t < startSec || t >= endSec) continue;
+
+            int band = static_cast<int>((t - startSec) / bandDurationSec);
+            if (band < 0) band = 0;
+            if (band >= numBands) band = numBands - 1;
+
+            for (int ch = 0; ch < channels; ++ch) {
+                float sample = 0.0f;
+
+                // サンプルフォーマット別に値を取得して-1.0〜1.0に正規化
+                if (frame.format == SampleFormat::FLTP) {
+                    if (ch < static_cast<int>(frame.data.size()) &&
+                        frame.data[ch].size() >= static_cast<size_t>((s + 1) * sizeof(float))) {
+                        sample = reinterpret_cast<const float*>(frame.data[ch].data())[s];
+                    }
+                } else if (frame.format == SampleFormat::FLT) {
+                    if (!frame.data.empty() &&
+                        frame.data[0].size() >= static_cast<size_t>((s * channels + ch + 1) * sizeof(float))) {
+                        sample = reinterpret_cast<const float*>(frame.data[0].data())[s * channels + ch];
+                    }
+                } else if (frame.format == SampleFormat::S16P) {
+                    if (ch < static_cast<int>(frame.data.size()) &&
+                        frame.data[ch].size() >= static_cast<size_t>((s + 1) * sizeof(int16_t))) {
+                        sample = reinterpret_cast<const int16_t*>(frame.data[ch].data())[s] / 32768.0f;
+                    }
+                } else if (frame.format == SampleFormat::S16) {
+                    if (!frame.data.empty() &&
+                        frame.data[0].size() >= static_cast<size_t>((s * channels + ch + 1) * sizeof(int16_t))) {
+                        sample = reinterpret_cast<const int16_t*>(frame.data[0].data())[s * channels + ch] / 32768.0f;
+                    }
+                } else if (frame.format == SampleFormat::S32P) {
+                    if (ch < static_cast<int>(frame.data.size()) &&
+                        frame.data[ch].size() >= static_cast<size_t>((s + 1) * sizeof(int32_t))) {
+                        sample = static_cast<float>(
+                            reinterpret_cast<const int32_t*>(frame.data[ch].data())[s]) / 2147483648.0f;
+                    }
+                } else if (frame.format == SampleFormat::S32) {
+                    if (!frame.data.empty() &&
+                        frame.data[0].size() >= static_cast<size_t>((s * channels + ch + 1) * sizeof(int32_t))) {
+                        sample = static_cast<float>(
+                            reinterpret_cast<const int32_t*>(frame.data[0].data())[s * channels + ch]) / 2147483648.0f;
+                    }
+                }
+
+                const float absSample = std::abs(sample);
+                if (absSample > result.peak[ch][band]) {
+                    result.peak[ch][band] = absSample;
+                }
+                // RMS: 二乗和を蓄積（後で平方根を計算）
+                result.rms[ch][band] += absSample * absSample;
+                sampleCount[ch][band]++;
+            }
+        }
+    }
+
+    // RMS: 平方根計算
+    for (int ch = 0; ch < result.channels; ++ch) {
+        for (int b = 0; b < result.numBands; ++b) {
+            if (sampleCount[ch][b] > 0) {
+                result.rms[ch][b] = std::sqrt(result.rms[ch][b] / sampleCount[ch][b]);
+            }
+        }
+    }
+
+    return result;
+}
+
+// ============================================================
+// メタデータ
+// ============================================================
+
+std::map<std::string, std::string> pbVideoEngine::getMetadata() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return {};
+    auto info = m_impl->demuxer->getStreamInfo();
+
+    std::map<std::string, std::string> meta;
+    // 基本情報
+    if (!info.filePath.empty())   meta["filepath"]  = info.filePath;
+    if (!info.formatName.empty()) meta["format"]    = info.formatName;
+    meta["duration"] = std::to_string(info.durationSec);
+
+    // 動画ストリーム情報
+    if (!info.videoStreams.empty()) {
+        const auto& vs = info.videoStreams[0];
+        meta["video_codec"]    = vs.codecName.empty() ? "native" : vs.codecName;
+        meta["video_width"]    = std::to_string(vs.width);
+        meta["video_height"]   = std::to_string(vs.height);
+        meta["video_duration"] = std::to_string(vs.durationSec);
+        if (vs.frameRate.num > 0 && vs.frameRate.den > 0) {
+            meta["video_fps"] = std::to_string(
+                static_cast<double>(vs.frameRate.num) / vs.frameRate.den);
+        }
+        if (vs.bitrate > 0) meta["video_bitrate"] = std::to_string(vs.bitrate);
+        if (!vs.profile.empty()) meta["video_profile"] = vs.profile;
+    }
+
+    // 音声ストリーム情報
+    if (!info.audioStreams.empty()) {
+        const auto& as = info.audioStreams[0];
+        meta["audio_codec"]      = as.codecName.empty() ? "native" : as.codecName;
+        meta["audio_samplerate"] = std::to_string(as.sampleRate);
+        meta["audio_channels"]   = std::to_string(as.channels);
+        meta["audio_duration"]   = std::to_string(as.durationSec);
+        if (as.bitrate > 0) meta["audio_bitrate"] = std::to_string(as.bitrate);
+    }
+
+    return meta;
+}
+
+// ============================================================
+// フェーズ1: DAW特化型 - タスク1: サンプルレベルタイムライン
+// ============================================================
+
+int64_t pbVideoEngine::getTotalSamples() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return 0;
+    auto info = m_impl->demuxer->getStreamInfo();
+    if (info.audioStreams.empty()) return 0;
+    const auto& as = info.audioStreams[0];
+    // 音声サンプルレートとdurationSecからサンプル総数を計算する
+    double durationSec = static_cast<double>(as.durationPts)
+                         * as.timeBase.num / as.timeBase.den;
+    return m_impl->timeline->getTotalSamples(durationSec);
+}
+
+int64_t pbVideoEngine::ptsToSample(int64_t pts) const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return 0;
+    auto info = m_impl->demuxer->getStreamInfo();
+    TimeBase tb = info.audioStreams.empty()
+                  ? TimeBase{1, 90000}
+                  : info.audioStreams[0].timeBase;
+    return m_impl->timeline->ptsToSample(pts, tb);
+}
+
+int64_t pbVideoEngine::sampleToPts(int64_t sampleIndex) const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return 0;
+    auto info = m_impl->demuxer->getStreamInfo();
+    TimeBase tb = info.audioStreams.empty()
+                  ? TimeBase{1, 90000}
+                  : info.audioStreams[0].timeBase;
+    return m_impl->timeline->sampleToPts(sampleIndex, tb);
+}
+
+AudioFrame pbVideoEngine::decodeAudioAtSample(int64_t sampleIndex) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen || !m_impl->audioDecoder) return {};
+    // サンプルインデックスをPTSに変換してシークしてからデコードする
+    int64_t pts = sampleToPts(sampleIndex);
+    seekAudioToPts(pts);
+    return decodeNextAudio();
+}
+
+bool pbVideoEngine::seekToSample(int64_t sampleIndex) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return false;
+    int64_t pts = sampleToPts(sampleIndex);
+    // seekToPtsは VideoFrame を返すが、音声シークも内部で実行される
+    seekToPts(pts);
+    seekAudioToPts(pts);
+    return true;
+}
+
+// ============================================================
+// フェーズ1: DAW特化型 - タスク2: 同期精度制御
+// ============================================================
+
+void pbVideoEngine::setSyncTolerance(double seconds) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->timeline->setSyncTolerance(seconds);
+}
+
+double pbVideoEngine::getSyncTolerance() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->timeline->getSyncTolerance();
+}
+
+void pbVideoEngine::setLateFrameDropThreshold(double seconds) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (seconds > 0.0) {
+        m_impl->lateFrameDropThreshold = seconds;
+    }
+}
+
+double pbVideoEngine::getLateFrameDropThreshold() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->lateFrameDropThreshold;
+}
+
+// ============================================================
+// フェーズ1: DAW特化型 - タスク3: スクラブ最適化
+// ============================================================
+
+void pbVideoEngine::setPreloadAheadFrames(int n) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->frameCache) {
+        m_impl->frameCache->setPreloadAhead(n);
+    }
+}
+
+void pbVideoEngine::setPreloadBehindFrames(int n) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->frameCache) {
+        m_impl->frameCache->setPreloadBehind(n);
+    }
+}
+
+VideoFrame pbVideoEngine::peekFrame(int64_t pts) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen || !m_impl->frameCache) return {};
+    // キャッシュから直接取得する（ノンブロッキング）
+    // FrameCache::get() は std::optional<VideoFrame> を返す
+    auto optFrame = m_impl->frameCache->get(pts);
+    return optFrame.has_value() ? optFrame.value() : VideoFrame{};
+}
+
+// ============================================================
+// フェーズ1: DAW特化型 - タスク4: 音声タイムストレッチ (WSOLA)
+// ============================================================
+
+void pbVideoEngine::setAudioTimeStretch(double ratio, bool preservePitch) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->audioProcessor) {
+        m_impl->audioProcessor->setTimeStretch(ratio, preservePitch);
+    }
+}
+
+// ============================================================
+// フェーズ1: DAW特化型 - タスク5: 映像オフセット補正
+// ============================================================
+
+void pbVideoEngine::setVideoOffsetSamples(int64_t offsetSamples) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->videoOffsetSamples = offsetSamples;
+}
+
+int64_t pbVideoEngine::getVideoOffsetSamples() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->videoOffsetSamples;
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク6-7: クリップ/マルチトラック
+// ============================================================
+
+EditTimeline& pbVideoEngine::getEditTimeline() {
+    return *m_impl->editTimeline;
+}
+
+const EditTimeline& pbVideoEngine::getEditTimeline() const {
+    return *m_impl->editTimeline;
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク8: コンポジター
+// ============================================================
+
+CompositorEngine& pbVideoEngine::getCompositor() {
+    return *m_impl->compositor;
+}
+
+bool pbVideoEngine::enableGpuCompositor() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->compositor) return false;
+    return m_impl->compositor->enableGpuCompositor();
+}
+
+CompositorTier pbVideoEngine::getActiveCompositorTier() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->compositor) return CompositorTier::CpuFallback;
+    return m_impl->compositor->getActiveTier();
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク9: キーフレームアニメーション
+// ============================================================
+
+KeyframeEngine& pbVideoEngine::getKeyframeEngine() {
+    return *m_impl->keyframeEngine;
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク14: Undo/Redo
+// ============================================================
+
+EditHistory& pbVideoEngine::getEditHistory() {
+    return *m_impl->editHistory;
+}
+
+void pbVideoEngine::executeCommand(std::unique_ptr<EditCommand> cmd) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->editHistory->execute(std::move(cmd));
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク15: XML/EDLエクスポート
+// ============================================================
+
+bool pbVideoEngine::exportFcpXml(const EditTimeline& timeline,
+                                  const std::string& outputPath,
+                                  const std::string& projectName) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->xmlEdlExporter->exportFcpXml(timeline, outputPath, projectName);
+}
+
+bool pbVideoEngine::exportEdl(const EditTimeline& timeline,
+                               const std::string& outputPath,
+                               const std::string& title) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->xmlEdlExporter->exportEdl(timeline, outputPath, title);
+}
+
+bool pbVideoEngine::exportTimeline(const EditTimeline& timeline,
+                                    const ExportProfile& profile,
+                                    ProgressCallback progressCb) {
+    // コールバック安全性: mutex 内では範囲計算のみ行い、
+    // progressCb を呼ぶ exportRange() は mutex 外で実行する
+    int64_t startPts = INT64_MAX;
+    int64_t endPts   = INT64_MIN;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+        if (!m_impl->isOpen) {
+            m_impl->setError(PbveError::NotInitialized, "exportTimeline: no file open");
+            return false;
+        }
+        const auto& tracks = timeline.getAllTrackIds();
+        if (tracks.empty()) {
+            m_impl->setError(PbveError::InvalidArgument, "exportTimeline: timeline is empty");
+            return false;
+        }
+        // 全トラックの開始/終了PTSを収集して全体範囲を計算する
+        for (const auto& trackId : tracks) {
+            const Track* track = timeline.getTrack(trackId);
+            if (!track || track->mute) continue;
+            for (const auto& clip : track->clips) {
+                if (clip.timelineStartPts < startPts) startPts = clip.timelineStartPts;
+                int64_t clipEnd = clip.timelineStartPts
+                                  + (clip.sourceOutPts - clip.sourceInPts);
+                if (clipEnd > endPts) endPts = clipEnd;
+            }
+        }
+        if (startPts == INT64_MAX || endPts == INT64_MIN) {
+            m_impl->setError(PbveError::InvalidArgument, "exportTimeline: no active clips");
+            return false;
+        }
+    } // ← mutex をここで解放
+    // mutex 外で exportRange を呼ぶ（progressCb がコールバック内から API を呼べる）
+    return exportRange(startPts, endPts, profile, progressCb);
+}
+
+// ============================================================
+// フェーズ2: Premiereクラス - タスク12: プロキシメディア
+// ============================================================
+
+bool pbVideoEngine::registerProxyMedia(const std::string& originalPath,
+                                        const std::string& proxyPath) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->proxyMap[originalPath] = proxyPath;
+    return true;
+}
+
+void pbVideoEngine::setUseProxyMedia(bool useProxy) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->useProxyMedia = useProxy;
+}
+
+bool pbVideoEngine::isUsingProxyMedia() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->useProxyMedia;
+}
+
+// ============================================================
+// Round2: 音声レイテンシ補正
+// ============================================================
+
+void pbVideoEngine::setAudioLatencyCompensation(int64_t samples) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->latencyCompensator->setAudioLatencySamples(samples);
+    // サンプルレートも設定する
+    if (m_impl->isOpen) {
+        auto info = m_impl->demuxer->getStreamInfo();
+        if (!info.audioStreams.empty()) {
+            m_impl->latencyCompensator->setSampleRate(info.audioStreams[0].sampleRate);
+        }
+    }
+}
+
+int64_t pbVideoEngine::getAudioLatencyCompensation() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->latencyCompensator->getAudioLatencySamples();
+}
+
+double pbVideoEngine::getAudioLatencySeconds() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->latencyCompensator->getLatencySeconds();
+}
+
+// ============================================================
+// Round2: リアルタイム再生
+// ============================================================
+
+void pbVideoEngine::setVideoCallback(VideoFrameCallback cb) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->setVideoCallback(std::move(cb));
+}
+
+void pbVideoEngine::setAudioCallback(AudioFrameCallback cb) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->setAudioCallback(std::move(cb));
+}
+
+bool pbVideoEngine::startRealtimePlayback() {
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
+    if (!m_impl->isOpen) {
+        m_impl->setError(PbveError::NotInitialized, "startRealtimePlayback: no file open");
+        return false;
+    }
+    PlaybackController::Components comps;
+    comps.demuxer        = m_impl->demuxer.get();
+    comps.videoDecoder   = m_impl->videoDecoder.get();
+    comps.audioDecoder   = m_impl->audioDecoder.get();
+    comps.audioProcessor = m_impl->audioProcessor.get();
+    comps.timeline       = m_impl->timeline.get();
+    comps.frameCache     = m_impl->frameCache.get();
+    return m_impl->playbackController->start(comps);
+}
+
+void pbVideoEngine::stopRealtimePlayback() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->stop();
+}
+
+void pbVideoEngine::pausePlayback() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->pause();
+}
+
+void pbVideoEngine::resumePlayback() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->resume();
+}
+
+bool pbVideoEngine::isPlaying() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->playbackController->isPlaying();
+}
+
+bool pbVideoEngine::isPaused() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->playbackController->isPaused();
+}
+
+void pbVideoEngine::setPlaybackSpeed(double speed) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->playbackController->setPlaybackSpeed(speed);
+}
+
+double pbVideoEngine::getPlaybackPositionSeconds() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->playbackController->getPlaybackPositionSeconds();
+}
+
+// ============================================================
+// Round2: 非同期音声ピーク解析
+// ============================================================
+
+void pbVideoEngine::getAudioPeaksAsync(double startSec,
+                                        double endSec,
+                                        int numBands,
+                                        AudioPeakCallback cb) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen || m_impl->currentFilePath.empty()) {
+        // ファイル未オープン時は失敗コールバックを呼ぶ
+        if (cb) cb(AudioPeakData{}, false);
+        return;
+    }
+    m_impl->asyncPeakAnalyzer->analyze(
+        m_impl->currentFilePath, startSec, endSec, numBands, std::move(cb));
+}
+
+void pbVideoEngine::cancelAudioPeakAnalysis() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->asyncPeakAnalyzer->cancel();
+}
+
+bool pbVideoEngine::isAudioPeakAnalysisRunning() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->asyncPeakAnalyzer->isRunning();
+}
+
+double pbVideoEngine::getAudioPeakAnalysisProgress() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->asyncPeakAnalyzer->getProgress();
+}
+
+std::optional<AudioPeakData> pbVideoEngine::getCachedAudioPeaks(
+    double startSec, double endSec, int numBands) const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen || m_impl->currentFilePath.empty()) return std::nullopt;
+    return m_impl->asyncPeakAnalyzer->getCached(
+        m_impl->currentFilePath, startSec, endSec, numBands);
+}
+
+// ============================================================
+// Round2: バックグラウンドエクスポート
+// ============================================================
+
+bool pbVideoEngine::startBackgroundExport(
+    int64_t startPts,
+    int64_t endPts,
+    const ExportProfile& profile,
+    BgExportProgressCallback progressCb,
+    BgExportCompleteCallback completeCb)
+{
+    PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
+    if (!m_impl->isOpen) {
+        m_impl->setError(PbveError::NotInitialized, "startBackgroundExport: no file open");
+        return false;
+    }
+    return m_impl->backgroundExporter->start(
+        this, startPts, endPts, profile, progressCb, completeCb);
+}
+
+void pbVideoEngine::cancelBackgroundExport() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->backgroundExporter->cancel();
+}
+
+bool pbVideoEngine::isBackgroundExportRunning() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->backgroundExporter->isRunning();
+}
+
+double pbVideoEngine::getBackgroundExportProgress() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->backgroundExporter->getProgress();
+}
+
+void pbVideoEngine::waitForBackgroundExport() {
+    // waitはロックを保持したままだとデッドロックになるため、ロックなしで呼ぶ
+    m_impl->backgroundExporter->waitForCompletion();
+}
+
+// ============================================================
+// Round2: プリフェッチスレッド制御
+// ============================================================
+
+void pbVideoEngine::enablePrefetch(bool enable) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->frameCache) return;
+    if (enable) {
+        if (m_impl->frameCache->isPrefetchRunning()) return;
+        if (!m_impl->isOpen) return;
+        // デコードコールバック: PTSを指定してVideFrameを返す
+        auto decodeCallback = [this](int64_t pts) -> VideoFrame {
+            return seekToPts(pts);
+        };
+        // タイムベースを取得
+        TimeBase tb{1, 90000};
+        auto info = m_impl->demuxer->getStreamInfo();
+        if (!info.videoStreams.empty()) {
+            tb = info.videoStreams[0].timeBase;
+        }
+        m_impl->frameCache->startPrefetchThread(decodeCallback, tb);
+    } else {
+        m_impl->frameCache->stopPrefetchThread();
+    }
+}
+
+void pbVideoEngine::requestPrefetch(int64_t pts) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->frameCache && m_impl->frameCache->isPrefetchRunning()) {
+        m_impl->frameCache->requestPrefetch(pts);
+    }
+}
+
+// ============================================================
+// マルチトラック音声ミキサー
+// ============================================================
+
+void pbVideoEngine::setAudioTrackMixSettings(const AudioTrackMixSettings& settings) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->audioTrackMixMap[settings.trackIndex] = settings;
+}
+
+AudioTrackMixSettings pbVideoEngine::getAudioTrackMixSettings(int trackIndex) const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    auto it = m_impl->audioTrackMixMap.find(trackIndex);
+    if (it != m_impl->audioTrackMixMap.end()) {
+        return it->second;
+    }
+    // 未登録の場合はデフォルト値を返す
+    AudioTrackMixSettings def;
+    def.trackIndex = trackIndex;
+    return def;
+}
+
+void pbVideoEngine::resetAllAudioTrackMixSettings() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->audioTrackMixMap.clear();
+    m_impl->masterVolume = 1.0f;
+}
+
+void pbVideoEngine::setMasterVolume(float vol) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    m_impl->masterVolume = std::clamp(vol, 0.0f, 4.0f);
+}
+
+float pbVideoEngine::getMasterVolume() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    return m_impl->masterVolume;
+}
+
+/**
+ * @brief AudioFrame から正規化 float サンプルを読み出すファイルスコープヘルパー
+ *
+ * 平面形式 (FLTP, S16P, S32P 等) とインターリーブ形式 (FLT, S16, S32 等) の
+ * 両方に対応する。チャンネル ch のサンプルインデックス s の値を
+ * -1.0〜+1.0 に正規化して返す。データ不足・未対応フォーマットは 0.0f を返す。
+ *
+ * @param frame   対象 AudioFrame
+ * @param ch      チャンネルインデックス
+ * @param s       サンプルインデックス
+ * @return 正規化サンプル値 (-1.0〜+1.0)
+ */
+static float mixerReadNormalizedSample(const AudioFrame& frame, int ch, int s) {
+    // 平面形式: ch 番目のプレーンからサンプルを読む
+    auto readPlanar = [&](int bps, auto readFn) -> float {
+        if (ch >= static_cast<int>(frame.data.size())) return 0.0f;
+        const auto& plane = frame.data[static_cast<size_t>(ch)];
+        const size_t offset = static_cast<size_t>(s) * static_cast<size_t>(bps);
+        if (offset + static_cast<size_t>(bps) > plane.size()) return 0.0f;
+        return readFn(plane.data() + offset);
+    };
+    // インターリーブ形式: data[0] からチャンネル間隔でサンプルを読む
+    auto readInterleaved = [&](int bps, auto readFn) -> float {
+        if (frame.data.empty()) return 0.0f;
+        const auto& plane = frame.data[0];
+        const int nch = frame.channels > 0 ? frame.channels : 1;
+        const size_t offset =
+            static_cast<size_t>(s * nch + ch) * static_cast<size_t>(bps);
+        if (offset + static_cast<size_t>(bps) > plane.size()) return 0.0f;
+        return readFn(plane.data() + offset);
+    };
+
+    switch (frame.format) {
+        case SampleFormat::FLTP:
+            return readPlanar(4, [](const uint8_t* p) {
+                return *reinterpret_cast<const float*>(p);
+            });
+        case SampleFormat::FLT:
+            return readInterleaved(4, [](const uint8_t* p) {
+                return *reinterpret_cast<const float*>(p);
+            });
+        case SampleFormat::S16P:
+            return readPlanar(2, [](const uint8_t* p) {
+                return *reinterpret_cast<const int16_t*>(p) / 32768.0f;
+            });
+        case SampleFormat::S16:
+            return readInterleaved(2, [](const uint8_t* p) {
+                return *reinterpret_cast<const int16_t*>(p) / 32768.0f;
+            });
+        case SampleFormat::S32P:
+            return readPlanar(4, [](const uint8_t* p) {
+                return static_cast<float>(
+                    *reinterpret_cast<const int32_t*>(p)) / 2147483648.0f;
+            });
+        case SampleFormat::S32:
+            return readInterleaved(4, [](const uint8_t* p) {
+                return static_cast<float>(
+                    *reinterpret_cast<const int32_t*>(p)) / 2147483648.0f;
+            });
+        default:
+            // 未対応フォーマットは 0 として扱う
+            return 0.0f;
+    }
+}
+
+AudioFrame pbVideoEngine::mixAudioTracksAtPts(int64_t pts) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+
+    // デマルチプレクサと音声デコーダが有効かを確認する
+    if (!m_impl->isOpen || !m_impl->demuxer || !m_impl->audioDecoder) {
+        return AudioFrame{};
+    }
+
+    // ファイル内の音声ストリーム数を取得する
+    const auto& info = m_impl->demuxer->getStreamInfo();
+    const int numAudioStreams = static_cast<int>(info.audioStreams.size());
+    if (numAudioStreams == 0) return AudioFrame{};
+
+    // ソロが設定されているトラックが存在するか確認する
+    bool hasSolo = false;
+    for (const auto& kv : m_impl->audioTrackMixMap) {
+        if (kv.second.solo) {
+            hasSolo = true;
+            break;
+        }
+    }
+
+    // 現在のアクティブストリームインデックスを保存する（処理後に復元するため）
+    const int savedTrack = m_impl->activeAudioStreamIndex;
+
+    // 出力バッファ (FLTP: チャンネル数 x サンプル数 の float 平面形式)
+    // 最初に有効なトラックを処理したタイミングで初期化する
+    int outChannels      = 0;
+    int outSamples       = 0;
+    int outSampleRate    = 0;
+    int64_t outPts       = 0;
+    TimeBase outTimeBase;
+    uint64_t outChannelLayout = 0;
+    std::vector<std::vector<float>> mixBuf;  // mixBuf[ch][sample] = 加算済みサンプル値
+    bool initialized = false;
+
+    for (int trackIdx = 0; trackIdx < numAudioStreams; ++trackIdx) {
+        // ミックス設定を取得する（未登録はデフォルト値を使う）
+        AudioTrackMixSettings cfg;
+        auto it = m_impl->audioTrackMixMap.find(trackIdx);
+        if (it != m_impl->audioTrackMixMap.end()) {
+            cfg = it->second;
+        } else {
+            cfg.trackIndex = trackIdx;
+        }
+
+        // ミュートされているトラックはスキップする
+        if (cfg.muted) continue;
+        // ソロが有効な場合、ソロでないトラックはスキップする
+        if (hasSolo && !cfg.solo) continue;
+
+        // このトラックをアクティブにしてデコードする
+        m_impl->activeAudioStreamIndex = trackIdx;
+
+        // seekAudioToPts → decodeNextAudio の流れでデコードする
+        // seekAudioToPts 内でも mutex を取得しようとするが recursive_mutex のため再入可能
+        AudioFrame frame = seekAudioToPts(pts);
+        if (!frame.isValid()) {
+            // デコード失敗は警告に留め次のトラックへ進む
+            m_impl->log(LogLevel::Debug,
+                "mixAudioTracksAtPts: track " + std::to_string(trackIdx)
+                + " decode failed, skipping");
+            continue;
+        }
+
+        // 初回の有効トラック: 出力バッファのサイズを決定して初期化する
+        if (!initialized) {
+            outChannels      = frame.channels;
+            outSamples       = frame.numSamples;
+            outSampleRate    = frame.sampleRate;
+            outPts           = frame.pts;
+            outTimeBase      = frame.timeBase;
+            outChannelLayout = frame.channelLayout;
+
+            if (outChannels <= 0 || outSamples <= 0) {
+                // フレーム情報が不正な場合は次のトラックへスキップする
+                continue;
+            }
+            // float 平面形式のゼロバッファを確保する
+            mixBuf.assign(
+                static_cast<size_t>(outChannels),
+                std::vector<float>(static_cast<size_t>(outSamples), 0.0f));
+            initialized = true;
+        }
+
+        // 処理するチャンネル数・サンプル数を出力バッファの範囲内にクランプする
+        const int numCh  = std::min(frame.channels, outChannels);
+        const int numSmp = std::min(frame.numSamples, outSamples);
+
+        // 線形パンニングゲイン:
+        //   pan=0   → 左=1.0, 右=1.0
+        //   pan=+1  → 左=0.0, 右=1.0（完全右）
+        //   pan=-1  → 左=1.0, 右=0.0（完全左）
+        const float panL = (cfg.pan <= 0.0f) ? 1.0f : (1.0f - cfg.pan);
+        const float panR = (cfg.pan >= 0.0f) ? 1.0f : (1.0f + cfg.pan);
+
+        for (int s = 0; s < numSmp; ++s) {
+            for (int ch = 0; ch < numCh; ++ch) {
+                // フォーマットに応じて正規化 float サンプルを読み出す
+                const float rawSample = mixerReadNormalizedSample(frame, ch, s);
+
+                // パンゲインはステレオ (2ch) の場合のみ適用する
+                // ch==0 が左、ch==1 が右として扱う
+                float panGain = 1.0f;
+                if (outChannels == 2) {
+                    panGain = (ch == 0) ? panL : panR;
+                }
+
+                // ボリュームとパンゲインを乗算して加算バッファに加える
+                mixBuf[static_cast<size_t>(ch)][static_cast<size_t>(s)]
+                    += rawSample * cfg.volume * panGain;
+            }
+        }
+    }
+
+    // アクティブストリームインデックスを処理前の状態に戻す
+    m_impl->activeAudioStreamIndex = savedTrack;
+
+    // 有効なトラックが 1 つもなかった場合は空フレームを返す
+    if (!initialized) return AudioFrame{};
+
+    // マスターボリュームを適用し、全サンプルを -1.0〜+1.0 にクランプする
+    for (auto& chBuf : mixBuf) {
+        for (auto& sample : chBuf) {
+            sample = std::clamp(sample * m_impl->masterVolume, -1.0f, 1.0f);
+        }
+    }
+
+    // 出力 AudioFrame を FLTP (32bit float 平面形式) で組み立てる
+    AudioFrame result;
+    result.pts           = outPts;
+    result.timeBase      = outTimeBase;
+    result.sampleRate    = outSampleRate;
+    result.channels      = outChannels;
+    result.numSamples    = outSamples;
+    result.format        = SampleFormat::FLTP;
+    result.channelLayout = outChannelLayout;
+
+    result.data.resize(static_cast<size_t>(outChannels));
+    for (int ch = 0; ch < outChannels; ++ch) {
+        // float 値を uint8_t バイト列として data に格納する
+        const auto& src = mixBuf[static_cast<size_t>(ch)];
+        result.data[static_cast<size_t>(ch)].resize(src.size() * sizeof(float));
+        std::memcpy(
+            result.data[static_cast<size_t>(ch)].data(),
+            src.data(),
+            src.size() * sizeof(float));
+    }
+
+    return result;
+}
+
+// ============================================================
 // グローバルユーティリティ
 // ============================================================
 
@@ -731,7 +2354,39 @@ const char* getVersion() {
 }
 
 const char* getBackendInfo() {
-    return "NativeOnly (VideoToolbox/MediaFoundation)";
+#if defined(__APPLE__)
+    // macOS: VideoToolbox バージョン情報
+    static std::string info;
+    if (info.empty()) {
+        info = "NativeOnly: VideoToolbox";
+        // 利用可能 HW アクセラを列挙して付記
+        HwAccelManager mgr;
+        auto avail = mgr.getAvailable();
+        for (auto hw : avail) {
+            if (hw == HwAccelType::VideoToolbox) info += " [HW]";
+        }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED)
+        info += " (macOS SDK "
+              + std::to_string(__MAC_OS_X_VERSION_MAX_ALLOWED / 10000)
+              + "." + std::to_string((__MAC_OS_X_VERSION_MAX_ALLOWED / 100) % 100) + ")";
+#endif
+    }
+    return info.c_str();
+#elif defined(_WIN32)
+    static std::string info;
+    if (info.empty()) {
+        info = "NativeOnly: MediaFoundation";
+        HwAccelManager mgr;
+        auto avail = mgr.getAvailable();
+        for (auto hw : avail) {
+            if (hw == HwAccelType::D3D11VA) info += " [D3D11VA]";
+            else if (hw == HwAccelType::QSV) info += " [QSV]";
+        }
+    }
+    return info.c_str();
+#else
+    return "NativeOnly (platform unknown)";
+#endif
 }
 
 std::vector<HwAccelType> getAvailableHwAccels() {
@@ -762,8 +2417,12 @@ const char* errorToString(PbveError err) {
         case PbveError::InvalidArgument: return "InvalidArgument";
         case PbveError::NotInitialized:  return "NotInitialized";
         case PbveError::EndOfStream:     return "EndOfStream";
-        case PbveError::IoError:         return "IoError";
-        default:                         return "Unknown";
+        case PbveError::IoError:               return "IoError";
+        case PbveError::HwDecoderUnavailable:  return "HwDecoderUnavailable";
+        case PbveError::SwFallbackUsed:        return "SwFallbackUsed";
+        case PbveError::ExportCancelled:       return "ExportCancelled";
+        case PbveError::NotSupported:          return "NotSupported";
+        default:                               return "Unknown";
     }
 }
 

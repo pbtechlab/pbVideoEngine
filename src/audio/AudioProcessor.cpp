@@ -2,11 +2,13 @@
 #define NOMINMAX
 #endif
 #include "pbVideoEngine/AudioProcessor.h"
+#include "pbVideoEngine/WSOLAProcessor.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace pbve {
@@ -175,6 +177,11 @@ struct AudioProcessor::Impl {
     PbveError lastError = PbveError::None;
     double masterClockSec = 0.0;
     bool initialized = false;
+
+    // タイムストレッチ用（WSOLA）
+    std::unique_ptr<WSOLAProcessor> wsola;
+    double stretchRatio = 1.0;
+    bool   stretchPreservePitch = true;
 };
 
 AudioProcessor::AudioProcessor() : m_impl(std::make_unique<Impl>()) {}
@@ -329,12 +336,56 @@ double AudioProcessor::getMasterClockSeconds() const {
 void AudioProcessor::reset() {
     m_impl->masterClockSec = 0.0;
     m_impl->lastError = PbveError::None;
+    // WSOLA もリセットする
+    if (m_impl->wsola) {
+        m_impl->wsola->reset();
+    }
 }
 
 void AudioProcessor::close() {
     m_impl->initialized = false;
+    m_impl->wsola.reset();
 }
 
 PbveError AudioProcessor::getLastError() const { return m_impl->lastError; }
+
+// ============================================================
+// タイムストレッチ実装
+// ============================================================
+
+void AudioProcessor::setTimeStretch(double ratio, bool preservePitch) {
+    m_impl->stretchRatio = ratio;
+    m_impl->stretchPreservePitch = preservePitch;
+
+    if (std::abs(ratio - 1.0) > 0.001) {
+        // 1.0 から外れている場合は WSOLA プロセッサを初期化する
+        if (!m_impl->wsola) {
+            m_impl->wsola = std::make_unique<WSOLAProcessor>();
+            // 変換後のサンプルレートとチャンネル数で初期化する
+            const int sr  = m_impl->params.dstSampleRate  > 0
+                            ? m_impl->params.dstSampleRate  : 44100;
+            const int ch  = m_impl->params.dstChannels    > 0
+                            ? m_impl->params.dstChannels    : 2;
+            m_impl->wsola->init(sr, ch);
+        }
+        m_impl->wsola->setRatio(ratio, preservePitch);
+    } else {
+        // 等速に戻った場合は WSOLA プロセッサを解放する
+        m_impl->wsola.reset();
+    }
+}
+
+AudioFrame AudioProcessor::convertWithStretch(const AudioFrame& input) {
+    // まず通常のフォーマット変換を行う
+    AudioFrame converted = convert(input);
+    if (!converted.isValid()) return {};
+
+    // WSOLA プロセッサが有効でかつ等速でない場合のみストレッチを適用する
+    if (m_impl->wsola && std::abs(m_impl->stretchRatio - 1.0) > 0.001) {
+        return m_impl->wsola->process(converted);
+    }
+
+    return converted;
+}
 
 } // namespace pbve

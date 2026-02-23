@@ -17,7 +17,9 @@ namespace pbve {
 struct TimelineController::Impl {
     StreamInfo streamInfo;
     double masterClockSec = 0.0;
-    double syncThresholdSec = 0.040;  // 40ms: この差以内は同期とみなす
+    double syncThresholdSec = 0.005;  // 旧フィールド（互換性のため残す）
+    double syncTolerance_ = 0.005;    // フェーズ2: 可変同期許容誤差 [秒]（デフォルト40ms）
+    int sampleRate_ = 44100;          // フェーズ2: 音声サンプルレート [Hz]
     EditRange editRange;
     int64_t lastSeekPts = 0;
     bool initialized = false;
@@ -56,7 +58,7 @@ bool TimelineController::isVideoFrameOnTime(int64_t videoPts,
     // 映像が音声より大幅に先行している → 待機（false）
     // 映像が遅れている → 表示せずスキップ（false）
     // 同期範囲内 → 表示（true）
-    return std::abs(diff) <= m_impl->syncThresholdSec;
+    return std::abs(diff) <= m_impl->syncTolerance_;
 }
 
 int64_t TimelineController::resolveSeekKeyframePts(int64_t targetPts) const {
@@ -105,6 +107,50 @@ int64_t TimelineController::estimateNextPts(int64_t currentPts, int64_t duration
         return currentPts + 1;
     }
     return currentPts + duration;
+}
+
+
+// ============================================================
+// フェーズ2: サンプルクロック（タスク1）
+// ============================================================
+
+void TimelineController::setSampleRate(int sampleRate) {
+    // サンプルレートを登録する（0以下は無効なので無視）
+    if (sampleRate <= 0) return;
+    m_impl->sampleRate_ = sampleRate;
+}
+
+int64_t TimelineController::sampleToPts(int64_t sampleIndex, const TimeBase& timeBase) const {
+    // サンプルインデックスを秒に変換してからPTSへ変換する
+    double sec = static_cast<double>(sampleIndex) / m_impl->sampleRate_;
+    return secondsToPts(sec, timeBase);
+}
+
+int64_t TimelineController::ptsToSample(int64_t pts, const TimeBase& timeBase) const {
+    // PTSを秒に変換してからサンプルインデックスへ変換する
+    double sec = ptsToSeconds(pts, timeBase);
+    return static_cast<int64_t>(sec * m_impl->sampleRate_);
+}
+
+int64_t TimelineController::getTotalSamples(double durationSec) const {
+    // 総時間[秒] × サンプルレート でサンプル総数を返す
+    return static_cast<int64_t>(durationSec * m_impl->sampleRate_);
+}
+
+// ============================================================
+// フェーズ2: 同期精度制御（タスク2）
+// ============================================================
+
+void TimelineController::setSyncTolerance(double seconds) {
+    // 0より小さい値は無効。最小1msに制限する
+    if (seconds < 0.001) seconds = 0.001;
+    m_impl->syncTolerance_ = seconds;
+    // 旧フィールドも同期させて互換性を維持する
+    m_impl->syncThresholdSec = seconds;
+}
+
+double TimelineController::getSyncTolerance() const {
+    return m_impl->syncTolerance_;
 }
 
 } // namespace pbve

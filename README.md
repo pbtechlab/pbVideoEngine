@@ -10,10 +10,18 @@ Windows 10+ / macOS Apple Silicon M1+ 対応の C++17 動画・音声エンジ�
 - **FFmpeg ゼロ依存**: macOS = VideoToolbox + AVFoundation + AudioToolbox、Windows = Media Foundation MFT
 - **LGPL フリー構成**: 商用利用可能（サードパーティライセンス義務なし）
 - **HW アクセラレーション優先**: macOS = VideoToolbox (Apple Silicon HW)、Windows = D3D11VA / MFT
-- **HW 失敗時は SW 自動フォールバック**: `allowHwFallback = true` がデフォルト
+- **HW 失敗時は SW 自動フォールバック**: `VideoEncodeSettings::allowHwFallback = true` がデフォルト。`VideoDecoder::init()` の `priority` パラメータで HW/SW を明示選択可能
 - **PTS ベースタイムライン**: フレーム番号管理禁止。常に PTS + time_base で管理
 - **Audio マスタークロック**: 動画は音声タイムラインに追従
 - **Mac/Win 完全共通 API**: 単一ヘッダ `pbVideoEngine.h` で両プラットフォーム対応
+- **正確シーク**: `seekToPtsAccurate()` / `seekToSecondsAccurate()` によるキーフレーム + GOP 内順次デコードでフレーム単位の精度を実現
+- **色空間変換・HDR→SDR トーンマッピング**: `setColorSpaceConversion()` で HDR(PQ/HLG) → SDR BT.709 変換（Reinhard トーンマッピング）をサポート
+- **10bit パイプライン**: P010LE（HW 10bit デコード出力）に対応。サムネイル・コンポジット・フィルタグラフでの自動変換
+- **マルチトラック音声ミキサー**: `setAudioTrackMixSettings()` / `mixAudioTracksAtPts()` でトラックごとのボリューム・パン・ミュート・ソロを設定可能（出力: FLTP 32bit float 平面形式）
+- **DAW特化型API (フェーズ1)**: サンプルレベルタイムライン・WSOLA タイムストレッチ・スクラブ最適化・同期精度制御・映像オフセット補正
+- **Premiere クラス編集エンジン (フェーズ2)**: マルチトラック EditTimeline・CPU コンポジター（8種ブレンドモード）・キーフレームアニメーション・Undo/Redo・FCPXML/EDL エクスポート・プロキシメディア
+- **Metal GPU コンポジタ（macOS）**: `enableGpuCompositor()` で Metal コンポジタを有効化。NV12→MTLTexture ゼロコピー + リアルタイム 4K 合成
+- **プレビュー品質スケール**: `setPreviewQuality()` / `setPreviewScale()` で 4K 高負荷時に解像度を下げてプレビューを維持（Full / Half / Quarter / Thumbnail）
 
 ---
 
@@ -34,6 +42,9 @@ Windows 10+ / macOS Apple Silicon M1+ 対応の C++17 動画・音声エンジ�
 | **H.264 エンコード** | VideoToolbox (HW) | Media Foundation (HW) |
 | **H.265/HEVC デコード** | VideoToolbox (HW) | Media Foundation (HW) |
 | **H.265/HEVC エンコード** | VideoToolbox (HW) | Media Foundation (HW) |
+| **WMV3 デコード** | - | Media Foundation (HW/SW) |
+| **WMV3 エンコード** | - | Media Foundation (HW/SW) |
+| **VC-1 デコード** | - | Media Foundation (HW/SW) |
 | **ProRes デコード** | VideoToolbox (HW) | - |
 | **ProRes エンコード** | VideoToolbox (HW) — Proxy/LT/422/HQ/4444 | - |
 | **AAC デコード** | AudioToolbox | Media Foundation |
@@ -42,10 +53,14 @@ Windows 10+ / macOS Apple Silicon M1+ 対応の C++17 動画・音声エンジ�
 | **PCM/WAV エンコード** | パススルー | パススルー |
 | **MP4 / MOV Mux** | AVAssetWriter | IMFSinkWriter |
 | **PTS シーク** | 対応 | 対応 |
+| **正確シーク（GOP内順次デコード）** | 対応 | 対応 |
 | **サムネイル生成** | 対応（バイリニア補間） | 対応（バイリニア補間） |
 | **スロー再生** | 対応 | 対応 |
 | **CFR 変換** | 対応 | 対応 |
 | **テロップ挿入** | 対応（簡易版） | 対応（簡易版） |
+| **色空間変換・HDR→SDR トーンマッピング** | 対応（Reinhard） | 対応（Reinhard） |
+| **10bit パイプライン（P010LE）** | 対応（VideoToolbox HW出力） | 対応（Media Foundation HW出力） |
+| **マルチトラック音声ミキサー** | 対応（ボリューム/パン/ミュート/ソロ） | 対応（ボリューム/パン/ミュート/ソロ） |
 
 ---
 
@@ -146,6 +161,46 @@ profile.audio.codec = pbve::AudioCodec::PCM_S16LE;  // WAV 形式の音声
 engine.exportRangeSeconds(0.0, 30.0, profile);
 ```
 
+### Windows 専用: WMV3 / VC-1 ファイルをデコード
+
+Windows では WMV3 (Windows Media Video 9) および VC-1 の入力ファイルを Media Foundation MFT でデコードできます。
+エンジンが `MFTEnumEx` で利用可能なデコーダーを自動選択します。
+
+```cpp
+// Windows: WMV3 (.wmv) ファイルをデコードして H.264 にトランスコード
+pbve::pbVideoEngine engine;
+engine.open("C:/path/to/video.wmv");  // WMV3 または VC-1 を自動検出
+
+auto info = engine.getStreamInfo();
+std::cout << "Codec: " << info.videoStreams[0].codecName << "\n";  // "wmv3" 等
+
+pbve::ExportProfile profile;
+profile.outputPath = "C:/output/converted.mp4";
+profile.video.codec = pbve::VideoCodec::H264;
+profile.audio.codec = pbve::AudioCodec::AAC;
+engine.exportRangeSeconds(0.0, info.durationSec, profile);
+```
+
+### HW/SW フォールバック制御
+
+```cpp
+// HW を強制使用（失敗時にエラーとする場合）
+pbve::ExportProfile profile;
+profile.video.preferredHwAccel = pbve::HwAccelType::D3D11VA;  // Windows HW優先
+profile.video.allowHwFallback  = false;  // HW失敗時は SW に移行しない
+profile.outputPath = "/tmp/output.mp4";
+profile.video.codec = pbve::VideoCodec::H264;
+engine.exportRangeSeconds(0.0, 10.0, profile);
+
+// デコーダーの HW/SW 優先順を明示指定（低レベルAPI）
+pbve::VideoDecoder decoder;
+std::vector<pbve::HwAccelType> priority = {
+    pbve::HwAccelType::VideoToolbox,  // macOS: HW 優先
+    pbve::HwAccelType::None           // 失敗時は SW にフォールバック
+};
+decoder.init(info.videoStreams[0], &hwAccelMgr, priority);
+```
+
 ### サムネイル生成
 
 ```cpp
@@ -161,7 +216,7 @@ auto thumb = engine.generateThumbnailAtSeconds(5.0, 320, 180);
 |---|---|
 | **フレーム番号管理禁止** | 全タイムライン操作は PTS + time_base |
 | **Audio マスタークロック** | 動画は音声 PTS に追従して表示タイミングを決定 |
-| **HW 優先・SW 自動フォールバック** | `allowHwFallback = true` がデフォルト |
+| **HW 優先・SW 自動フォールバック** | `VideoEncodeSettings::allowHwFallback = true` がデフォルト。HW初期化失敗時は SW に自動移行 |
 | **PImpl パターン** | 公開ヘッダに実装依存を露出しない（ABI 安定） |
 | **FFmpeg ゼロ** | OS API のみ使用。追加バイナリ配布義務なし |
 
@@ -202,6 +257,35 @@ pbVideoEngine/
     └── test_seek_regression.cpp
 ```
 
+
+---
+
+## DAW・編集エンジン機能
+
+### フェーズ1: DAW特化型API
+
+| 機能 | API | 説明 |
+|---|---|---|
+| サンプルレベルタイムライン | `getTotalSamples()` / `ptsToSample()` / `sampleToPts()` | 音声サンプル精度のタイムライン操作 |
+| サンプル単位デコード | `decodeAudioAtSample()` / `seekToSample()` | 指定サンプル位置への即時アクセス |
+| 同期精度制御 | `setSyncTolerance()` / `getSyncTolerance()` | AV同期許容誤差（デフォルト5ms）を可変設定 |
+| スクラブ最適化 | `setPreloadAheadFrames()` / `setPreloadBehindFrames()` | 順/逆方向スクラブ向け先読みキャッシュ |
+| ノンブロッキングフレーム取得 | `peekFrame()` | キャッシュヒット時ゼロレイテンシ取得 |
+| WSOLAタイムストレッチ | `setAudioTimeStretch(ratio, preservePitch)` | ピッチ保持対応の可変速再生 |
+| 映像オフセット補正 | `setVideoOffsetSamples()` / `getVideoOffsetSamples()` | 音声基準でサンプル精度のAV補正 |
+
+### フェーズ2: Premiereクラス編集エンジン
+
+| 機能 | API / クラス | 説明 |
+|---|---|---|
+| マルチトラック編集タイムライン | `EditTimeline` — `addTrack()` / `addClip()` / `trimClipIn()` / `splitClip()` | Track/Clip CRUD・トリム・分割 |
+| CPUコンポジター | `CompositorEngine` — `composite()` / `applyTransition()` | 8種ブレンドモード / クロスフェード等トランジション |
+| キーフレームアニメーション | `KeyframeEngine` — `addKeyframe()` / `evaluate()` | Linear / Bezier / Hold / EaseIn / EaseOut |
+| Undo/Redo | `EditHistory` — `undo()` / `redo()` | Commandパターンによる操作履歴管理 |
+| FCPXML/EDLエクスポート | `exportFcpXml()` / `exportEdl()` | FCPXML v1.10 / CMX3600 EDL形式 |
+| タイムラインエクスポート | `exportTimeline()` | 編集結果を H.264/AAC 等にエンコード出力 |
+| プロキシメディア | `registerProxyMedia()` / `setUseProxyMedia()` | 低解像度プロキシで編集応答性を向上 |
+
 ---
 
 ## ドキュメント
@@ -214,7 +298,7 @@ pbVideoEngine/
 
 ## 既知の制限事項
 
-- **WMV / VC-1 / VP9 等**: NativeOnly 構成では非対応
+- **VP9 / AV1 等**: NativeOnly 構成では非対応
 - **60ch 超の音声**: 未テスト
 - **テロップ挿入**: drawtext の完全な位置合わせは未対応
 - **Windows ProRes**: Media Foundation は ProRes 非対応（macOS 専用）
@@ -225,3 +309,17 @@ pbVideoEngine/
 
 本ライブラリは OS ネイティブ API のみを使用するため、FFmpeg や他のサードパーティライブラリを同梱しません。
 商用製品への組み込みにあたって追加のライセンス義務は発生しません。
+
+---
+
+## コーデック特許について
+
+pbVideoEngine はコーデック実装を内包せず、OS 組み込みのコーデック実装（macOS: VideoToolbox / Windows: Media Foundation）を呼び出すのみです。
+
+| プラットフォーム | 利用するコーデック実装 | 特許ライセンス |
+|------|------|------|
+| macOS | Apple VideoToolbox | macOS/iOS 使用許諾に含まれる |
+| Windows | Microsoft Media Foundation | Windows 使用許諾に含まれる |
+
+H.264 / HEVC / AAC 等の特許ライセンスについては、各 OS ベンダーの使用許諾条件が適用されます。
+商用製品への組み込みを検討する際は、法務部門にご確認ください。

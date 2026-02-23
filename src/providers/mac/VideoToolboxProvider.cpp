@@ -148,7 +148,7 @@ class MacVideoToolboxDecoderProvider final : public INativeVideoDecoder {
 public:
     ~MacVideoToolboxDecoderProvider() override { close(); }
 
-    bool init(const VideoStreamInfo& streamInfo, HwAccelManager*, const std::vector<HwAccelType>&) override {
+    bool init(const VideoStreamInfo& streamInfo, HwAccelManager*, const std::vector<HwAccelType>& priority) override {
         OSType codecType = 0;
         switch (streamInfo.codec) {
             case VideoCodec::H264: codecType = kCMVideoCodecType_H264; break;
@@ -211,23 +211,103 @@ public:
         cb.decompressionOutputCallback = &MacVideoToolboxDecoderProvider::decompressionCallback;
         cb.decompressionOutputRefCon = this;
 
-        status = VTDecompressionSessionCreate(
-            kCFAllocatorDefault,
-            formatDesc_,
-            nullptr,
-            destinationAttrs,
-            &cb,
-            &session_);
+        // priority から SW 強制指定かどうかを判断する
+        // priority が空、または HwAccelType::VideoToolbox を含む場合は HW を最初に試みる
+        bool forceSwOnly = false;
+        if (!priority.empty() && priority[0] == HwAccelType::None) {
+            // 先頭が None で VideoToolbox が含まれていない場合のみ SW 強制
+            bool hasHwEntry = false;
+            for (const auto& t : priority) {
+                if (t != HwAccelType::None) { hasHwEntry = true; break; }
+            }
+            forceSwOnly = !hasHwEntry;
+        }
+
+        // HW アクセラレーションを要求してセッション生成を試みる（SW 強制でない限り）
+        OSStatus hwStatus = -1;  // noErr でない初期値
+        if (!forceSwOnly) {
+            CFMutableDictionaryRef decoderSpec = CFDictionaryCreateMutable(
+                kCFAllocatorDefault, 1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks);
+            if (decoderSpec) {
+                CFDictionarySetValue(decoderSpec,
+                    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                    kCFBooleanTrue);
+
+                hwStatus = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    formatDesc_,
+                    decoderSpec,
+                    destinationAttrs,
+                    &cb,
+                    &session_);
+                CFRelease(decoderSpec);
+
+                if (hwStatus != noErr) {
+                    // HW セッション作成失敗: SW フォールバックを試みる
+                    if (session_) {
+                        VTDecompressionSessionInvalidate(session_);
+                        CFRelease(session_);
+                        session_ = nullptr;
+                    }
+                }
+            }
+        }
+
+        // HW 失敗または SW 強制の場合は specification なしで再試行する
+        bool usedSwFallback = false;
+        if (forceSwOnly || hwStatus != noErr) {
+            status = VTDecompressionSessionCreate(
+                kCFAllocatorDefault,
+                formatDesc_,
+                nullptr,
+                destinationAttrs,
+                &cb,
+                &session_);
+            usedSwFallback = true;
+        } else {
+            status = hwStatus;
+        }
 
         CFRelease(destinationAttrs);
 
-        if (status != noErr) {
+        if (status != noErr || !session_) {
+            // SW も失敗: エラーログを出して終了する
+            fprintf(stderr, "[pbve] VideoToolbox decode init failed: OSStatus=%d\n",
+                    static_cast<int>(status));
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
 
-        activeHwAccel_ = HwAccelType::VideoToolbox;
-        decoderName_ = "videotoolbox_direct";
+        // フォールバックが発生した場合はその旨をログに出す
+        if (!forceSwOnly && hwStatus != noErr && usedSwFallback) {
+            fprintf(stderr,
+                    "[pbve] VideoToolbox SW decode (HW unavailable): OSStatus=%d\n",
+                    static_cast<int>(hwStatus));
+            activeHwAccel_ = HwAccelType::None;
+        } else if (!usedSwFallback) {
+            // HW セッション作成成功: 実際の使用状況を確認して記録する
+            CFBooleanRef usingHW = nullptr;
+            if (VTSessionCopyProperty(session_,
+                    kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                    kCFAllocatorDefault, &usingHW) == noErr && usingHW) {
+                activeHwAccel_ = (usingHW == kCFBooleanTrue)
+                    ? HwAccelType::VideoToolbox
+                    : HwAccelType::None;
+                CFRelease(usingHW);
+            } else {
+                // プロパティ取得失敗時は VideoToolbox として扱う
+                activeHwAccel_ = HwAccelType::VideoToolbox;
+            }
+        } else {
+            // SW 強制指定
+            activeHwAccel_ = HwAccelType::None;
+        }
+
+        decoderName_ = (activeHwAccel_ == HwAccelType::VideoToolbox)
+            ? "videotoolbox_hw"
+            : "videotoolbox_sw";
         return true;
     }
 
@@ -528,19 +608,56 @@ public:
         const int width = settings.width > 0 ? settings.width : 16;
         const int height = settings.height > 0 ? settings.height : 16;
 
-        OSStatus status = VTCompressionSessionCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            codecType,
-            nullptr,
-            nullptr,
-            nullptr,
-            &MacVideoToolboxEncoderProvider::compressionCallback,
-            this,
-            &session_);
+        // HW 優先かどうかを settings から判断する
+        const bool preferHW = (settings.preferredHwAccel != HwAccelType::None);
+        const bool allowSwFallback = settings.allowHwFallback;
 
-        if (status != noErr) {
+        OSStatus status = noErr;
+
+        if (preferHW) {
+            // HW アクセラレーターを優先使用するよう RequireHardwareAcceleratedVideoEncoder を指定する
+            CFMutableDictionaryRef encoderSpec = CFDictionaryCreateMutable(
+                kCFAllocatorDefault, 1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks);
+            if (encoderSpec) {
+                CFDictionarySetValue(encoderSpec,
+                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                    kCFBooleanTrue);
+
+                status = VTCompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    width, height, codecType,
+                    encoderSpec,
+                    nullptr, nullptr,
+                    &MacVideoToolboxEncoderProvider::compressionCallback,
+                    this,
+                    &session_);
+                CFRelease(encoderSpec);
+            }
+        }
+
+        // HW セッション作成失敗、または SW 優先の場合は specification なしで再試行する
+        if (status != noErr || !preferHW) {
+            if (session_) {
+                // 既にセッションが存在する場合は解放してからやり直す
+                VTCompressionSessionInvalidate(session_);
+                CFRelease(session_);
+                session_ = nullptr;
+            }
+
+            if (!preferHW || allowSwFallback) {
+                status = VTCompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    width, height, codecType,
+                    nullptr, nullptr, nullptr,
+                    &MacVideoToolboxEncoderProvider::compressionCallback,
+                    this,
+                    &session_);
+            }
+        }
+
+        if (status != noErr || !session_) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
@@ -565,8 +682,22 @@ public:
         }
         VTCompressionSessionPrepareToEncodeFrames(session_);
 
-        activeHwAccel_ = HwAccelType::VideoToolbox;
-        encoderName_ = "videotoolbox_direct";
+        // HW/SW の実際の使用状況を確認して記録する
+        CFBooleanRef usingHW = nullptr;
+        if (VTSessionCopyProperty(session_,
+                kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                kCFAllocatorDefault, &usingHW) == noErr && usingHW) {
+            activeHwAccel_ = (usingHW == kCFBooleanTrue)
+                ? HwAccelType::VideoToolbox
+                : HwAccelType::None;
+            CFRelease(usingHW);
+        } else {
+            // プロパティ取得失敗時は VideoToolbox として扱う
+            activeHwAccel_ = HwAccelType::VideoToolbox;
+        }
+        encoderName_ = (activeHwAccel_ == HwAccelType::VideoToolbox)
+            ? "videotoolbox_hw"
+            : "videotoolbox_sw";
         return true;
     }
 

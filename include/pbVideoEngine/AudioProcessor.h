@@ -84,6 +84,25 @@ public:
     void close();
     PbveError getLastError() const;
 
+    // ============================================================
+    // タイムストレッチ（WSOLA 統合）
+    // ============================================================
+
+    /**
+     * @brief タイムストレッチ比率を設定する
+     * @param ratio          1.0=等速、0.5=半速、2.0=倍速
+     * @param preservePitch  true=WSOLA（ピッチ保持）、false=単純リサンプル
+     */
+    void setTimeStretch(double ratio, bool preservePitch = true);
+
+    /**
+     * @brief タイムストレッチ済み変換フレームを返す
+     *
+     * 内部で convert() を呼んだ後、WSOLAProcessor に通す。
+     * ratio が 1.0 に近い場合はストレッチをスキップする。
+     */
+    AudioFrame convertWithStretch(const AudioFrame& input);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

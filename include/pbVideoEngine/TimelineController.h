@@ -117,9 +117,56 @@ public:
      */
     int64_t estimateNextPts(int64_t currentPts, int64_t duration) const;
 
+
+    // ============================================================
+    // サンプルクロック（フェーズ2 タスク1）
+    // ============================================================
+
+    /**
+     * @brief サンプルクロックを設定する（サンプルレートを登録）
+     * @param sampleRate 音声サンプルレート [Hz]
+     */
+    void setSampleRate(int sampleRate);
+
+    /**
+     * @brief 音声サンプルインデックスに対応する PTS を返す
+     * @param sampleIndex サンプルインデックス
+     * @param timeBase 変換先タイムベース
+     */
+    int64_t sampleToPts(int64_t sampleIndex, const TimeBase& timeBase) const;
+
+    /**
+     * @brief PTS に対応する音声サンプルインデックスを返す
+     * @param pts 変換元PTS
+     * @param timeBase PTSのタイムベース
+     */
+    int64_t ptsToSample(int64_t pts, const TimeBase& timeBase) const;
+
+    /**
+     * @brief 音声サンプル総数（ファイル全体）を返す
+     * @param durationSec コンテンツの総時間[秒]
+     */
+    int64_t getTotalSamples(double durationSec) const;
+
+    // ============================================================
+    // 同期精度制御（フェーズ2 タスク2）
+    // ============================================================
+
+    /**
+     * @brief 動画フレーム表示の同期許容誤差を設定する
+     * @param seconds 許容誤差[秒]（デフォルト 0.040 = 40ms）
+     */
+    void setSyncTolerance(double seconds);
+
+    /**
+     * @brief 現在の同期許容誤差を返す
+     */
+    double getSyncTolerance() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
 
 } // namespace pbve
+

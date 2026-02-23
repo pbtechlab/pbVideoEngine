@@ -40,6 +40,8 @@ endif()
 # ============================================================
 set(PBVE_SOURCES
     src/core/pbVideoEngine.cpp
+    src/core/PlaybackController.cpp
+    src/core/BackgroundExporter.cpp
     src/codec/Decoder.cpp
     src/codec/Encoder.cpp
     src/codec/NativeCodecProvider.cpp
@@ -47,17 +49,27 @@ set(PBVE_SOURCES
     src/providers/mac/VideoToolboxProvider.cpp
     src/providers/win/MediaFoundationProvider.cpp
     src/audio/AudioProcessor.cpp
+    src/audio/LatencyCompensator.cpp
+    src/audio/AsyncAudioPeak.cpp
+    src/audio/WSOLAProcessor.cpp
     src/filter/FilterGraph.cpp
     src/timeline/TimelineController.cpp
     src/timeline/SeekPlanner.cpp
     src/timeline/FrameCache.cpp
+    src/timeline/Compositor.cpp
+    src/timeline/KeyframeEngine.cpp
+    src/timeline/ClipManager.cpp
     src/hwaccel/HwAccelManager.cpp
     src/utils/Utils.cpp
+    src/timeline/EditHistory.cpp
+    src/io/XmlEdlExporter.cpp
 )
 
 if(APPLE)
     list(APPEND PBVE_SOURCES src/core/Demuxer.mm)
     list(APPEND PBVE_SOURCES src/codec/Muxer.mm)
+    # Metal GPU コンポジタ（macOS 専用）
+    list(APPEND PBVE_SOURCES src/timeline/MetalCompositor.mm)
 else()
     list(APPEND PBVE_SOURCES src/core/Demuxer.cpp)
     list(APPEND PBVE_SOURCES src/codec/Muxer.cpp)
@@ -66,17 +78,28 @@ endif()
 
 set(PBVE_HEADERS
     include/pbVideoEngine/pbVideoEngine.h
+    include/pbVideoEngine/PlaybackController.h
+    include/pbVideoEngine/BackgroundExporter.h
     include/pbVideoEngine/Types.h
     include/pbVideoEngine/Demuxer.h
     include/pbVideoEngine/Decoder.h
     include/pbVideoEngine/Encoder.h
     include/pbVideoEngine/NativeCodecProvider.h
     include/pbVideoEngine/AudioProcessor.h
+    include/pbVideoEngine/LatencyCompensator.h
+    include/pbVideoEngine/AsyncAudioPeak.h
     include/pbVideoEngine/FilterGraph.h
     include/pbVideoEngine/TimelineController.h
     include/pbVideoEngine/SeekPlanner.h
     include/pbVideoEngine/FrameCache.h
+    include/pbVideoEngine/Timeline.h
     include/pbVideoEngine/HwAccelManager.h
+    include/pbVideoEngine/WSOLAProcessor.h
+    include/pbVideoEngine/EditCommand.h
+    include/pbVideoEngine/XmlEdlExporter.h
+    include/pbVideoEngine/Compositor.h
+    include/pbVideoEngine/KeyframeEngine.h
+    include/pbVideoEngine/MetalCompositor.h
 )
 
 # ============================================================
@@ -147,6 +170,19 @@ install(TARGETS pbVideoEngine
 install(DIRECTORY include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+
+# ============================================================
+# FFmpeg 非混入 ポストビルド検証（macOS のみ）
+# ============================================================
+if(APPLE)
+    # FFmpeg ライブラリが混入していないことをビルド後に検証する
+    # シェルスクリプト内でパイプや条件分岐を使うため外部スクリプトに委譲する
+    add_custom_command(TARGET pbVideoEngine POST_BUILD
+        COMMAND ${CMAKE_SOURCE_DIR}/platform/mac/check_no_ffmpeg.sh
+                $<TARGET_FILE:pbVideoEngine>
+        COMMENT "FFmpeg 非混入を検証中..."
+    )
+endif()
 
 # ============================================================
 # テスト
