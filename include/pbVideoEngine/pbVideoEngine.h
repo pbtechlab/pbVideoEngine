@@ -878,6 +878,65 @@ public:
     bool isPaused() const;
 
     /**
+     * @brief 現在の再生状態を返す
+     *
+     * リアルタイム統合やUIのボタン状態管理に使用する。
+     * startRealtimePlayback() 前は PlaybackState::Idle を返す。
+     *
+     * @return PlaybackState (Idle / Playing / Paused / Buffering / EndOfStream / Error)
+     */
+    PlaybackState getPlaybackState() const;
+
+    /**
+     * @brief リアルタイム再生の統計情報を返す
+     *
+     * startRealtimePlayback() 後からの累積統計。
+     * droppedFrames・avgDecodeTimeMs・avgLatencyMs・currentFps など。
+     * 停止中は全フィールド 0 のデフォルト値を返す。
+     *
+     * @return RealtimeStatistics
+     */
+    RealtimeStatistics getRealtimeStatistics() const;
+
+    /**
+     * @brief リアルタイム再生統計カウンタをリセットする
+     *
+     * シーク後など計測区間をリセットしたい場合に呼ぶ。
+     */
+    void resetRealtimeStatistics();
+
+    /**
+     * @brief リアルタイム再生のパケットキュー上限を設定する（バックプレッシャ制御）
+     *
+     * UIスレッドが重い・コールバックが遅い場合にキューを小さくすると、
+     * Demuxスレッドが自動的にブロックされてメモリ過多を防ぐ。
+     *
+     * デフォルトは映像・音声ともに 60 パケット。
+     * 大きくするとバッファリング余裕が増えるが、メモリを多く使用する。
+     *
+     * @param maxVideoPackets 映像キューの最大パケット数（1以上）
+     * @param maxAudioPackets 音声キューの最大パケット数（-1 で映像と同値）
+     */
+    void setRealtimeQueueLimit(int maxVideoPackets, int maxAudioPackets = -1);
+
+    /**
+     * @brief 映像パケットキュー上限を設定する（バックプレッシャ制御）
+     *
+     * デフォルト: 60。UIが重い場合は小さく（10〜20）設定して
+     * メモリ消費とフレームドロップのバランスを取る。
+     *
+     * @param maxPackets キュー上限（1以上）
+     */
+    void setVideoQueueLimit(int maxPackets);
+
+    /**
+     * @brief 音声パケットキュー上限を設定する（バックプレッシャ制御）
+     *
+     * @param maxPackets キュー上限（1以上）
+     */
+    void setAudioQueueLimit(int maxPackets);
+
+    /**
      * @brief 再生速度を設定する（1.0=等速、0.5=半速、2.0=2倍速）
      */
     void setPlaybackSpeed(double speed);

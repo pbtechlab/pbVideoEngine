@@ -558,6 +558,40 @@ v1.1 で `logMutex` を導入し、以下のパターンに変更した:
 
 ---
 
+### PlaybackState 状態管理
+
+`PlaybackController` は以下の atomic フラグから `PlaybackState` を導出する:
+
+| 条件 | PlaybackState |
+|------|--------------|
+| `!running` かつ `!eosReached` | `Idle` |
+| `!running` かつ `eosReached` | `EndOfStream` |
+| `running` かつ `paused` | `Paused` |
+| `running` かつ `videoBuffering` | `Buffering` |
+| `running` かつ `!paused` かつ `!buffering` | `Playing` |
+
+`videoBuffering` は映像パケットキューが空のときに true、パケット受信後に false となる。
+
+### RealtimeStatistics の計測方法
+
+- **droppedFrames**: `videoLoop()` 内で `diff < -syncTolerance` のときインクリメント
+- **decodeTimeAvgMs**: デコード前後の `chrono::steady_clock` 差を指数移動平均（α=0.1）で平滑化
+- **avgLatencyMs**: `|frameSec - masterClockSec|` の指数移動平均（α=0.1）
+- **currentFps**: 1秒スライディングウィンドウでフレーム数をカウント
+
+### バックプレッシャ設計
+
+`PacketQueue::maxSize` を `std::atomic<int>` にして `setVideoQueueLimit()` / `setAudioQueueLimit()` から動的変更可能にした。
+
+キューが満杯のとき `push()` は `condition_variable::wait()` でブロックする。
+これにより Demux スレッドが自然にバックプレッシャを受け、コールバックが重い場合に自動的にスロットリングされる。
+
+設計上の注意:
+- `audioQueueLimit` を小さくしすぎると音声が途切れる
+- `videoQueueLimit` のみ絞ることで映像ドロップを増やし音声を優先できる（音声マスタークロック方式のため映像ドロップはA/V同期を壊さない）
+
+---
+
 ## 10. エクスポートパイプライン設計
 
 ```

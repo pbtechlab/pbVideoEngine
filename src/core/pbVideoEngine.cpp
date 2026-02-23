@@ -1967,6 +1967,46 @@ bool pbVideoEngine::isPaused() const {
     return m_impl->playbackController->isPaused();
 }
 
+PlaybackState pbVideoEngine::getPlaybackState() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->isOpen) return PlaybackState::Error;
+    return m_impl->playbackController->getState();
+}
+
+RealtimeStatistics pbVideoEngine::getRealtimeStatistics() const {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (!m_impl->playbackController) return {};
+    return m_impl->playbackController->getStatistics();
+}
+
+void pbVideoEngine::resetRealtimeStatistics() {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->playbackController) {
+        m_impl->playbackController->resetStatistics();
+    }
+}
+
+void pbVideoEngine::setRealtimeQueueLimit(int maxVideoPackets, int maxAudioPackets) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->playbackController) {
+        m_impl->playbackController->setFrameQueueLimit(maxVideoPackets, maxAudioPackets);
+    }
+}
+
+void pbVideoEngine::setVideoQueueLimit(int maxPackets) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->playbackController) {
+        m_impl->playbackController->setVideoQueueLimit(maxPackets);
+    }
+}
+
+void pbVideoEngine::setAudioQueueLimit(int maxPackets) {
+    std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+    if (m_impl->playbackController) {
+        m_impl->playbackController->setAudioQueueLimit(maxPackets);
+    }
+}
+
 void pbVideoEngine::setPlaybackSpeed(double speed) {
     std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
     m_impl->playbackController->setPlaybackSpeed(speed);

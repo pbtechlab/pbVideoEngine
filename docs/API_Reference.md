@@ -51,6 +51,8 @@
    - [BackendPolicy](#79-backendpolicy)
    - [PbveError](#710-pbveerror)
    - [LogLevel](#711-loglevel)
+   - [PlaybackState](#712-playbackstate)
+   - [RealtimeStatistics](#713-realtimestatistics)
 8. [グローバル関数](#8-グローバル関数)
 9. [コード例](#9-コード例)
    - [基本使用例（デコード）](#91-基本使用例デコード)
@@ -1408,6 +1410,62 @@ using LogCallback = std::function<void(LogLevel level, const std::string& messag
 
 ---
 
+### 7.12 `PlaybackState`
+
+リアルタイム再生コントローラーの現在状態を表す列挙型。`getPlaybackState()` で取得する。
+
+```cpp
+enum class PlaybackState {
+    Idle,        // 未開始 / 停止済み（startRealtimePlayback() 呼び出し前）
+    Playing,     // 再生中（音声マスタークロック進行中）
+    Paused,      // pausePlayback() による一時停止中
+    Buffering,   // パケットキューが空で映像デコードを待機中（ネットワーク遅延等）
+    EndOfStream, // ストリーム終端（再生完了）。stopRealtimePlayback() を呼ぶまで維持
+    Error,       // エラー状態
+};
+```
+
+| 状態 | 意味 |
+|------|------|
+| `Idle` | 未開始 / 停止済み（`startRealtimePlayback()` 呼び出し前） |
+| `Playing` | 再生中（音声マスタークロック進行中） |
+| `Paused` | `pausePlayback()` による一時停止中 |
+| `Buffering` | パケットキューが空で映像デコードを待機中（ネットワーク遅延等） |
+| `EndOfStream` | ストリーム終端（再生完了）。`stopRealtimePlayback()` を呼ぶまで維持 |
+| `Error` | エラー状態 |
+
+---
+
+### 7.13 `RealtimeStatistics`
+
+リアルタイム再生中のパフォーマンス統計情報を保持する構造体。`getRealtimeStatistics()` で取得する。
+
+```cpp
+struct RealtimeStatistics {
+    uint64_t droppedFrames    = 0;    // 遅延スキップフレーム数
+    uint64_t totalFrames      = 0;    // 表示フレーム数（VideoFrameCallback に渡した総数）
+    double   decodeTimeAvgMs  = 0.0;  // 平均デコード時間 [ms]（指数移動平均 α=0.1）
+    double   avgLatencyMs     = 0.0;  // 平均提示遅延 [ms]（指数移動平均 α=0.1）
+    double   currentFps       = 0.0;  // 現在の FPS（直近1秒のフレームレート）
+    int      videoQueueSize   = 0;    // 映像パケットキュー現在サイズ
+    int      audioQueueSize   = 0;    // 音声パケットキュー現在サイズ
+    int      videoQueueLimit  = 60;   // 映像パケットキュー上限（バックプレッシャ設定値）
+    int      audioQueueLimit  = 60;   // 音声パケットキュー上限
+};
+```
+
+| フィールド | 説明 |
+|-----------|------|
+| `droppedFrames` | A/V 同期維持のためスキップしたフレーム数（映像が音声より遅れた場合） |
+| `totalFrames` | `VideoFrameCallback` に渡したフレーム総数 |
+| `decodeTimeAvgMs` | 映像デコード処理時間の指数移動平均 [ms]（α=0.1） |
+| `avgLatencyMs` | 映像提示タイミングと音声クロックの差の移動平均 [ms] |
+| `currentFps` | 直近1秒のフレームレート [fps] |
+| `videoQueueSize` / `audioQueueSize` | 現在のパケットキュー蓄積数 |
+| `videoQueueLimit` / `audioQueueLimit` | バックプレッシャ設定値（`setVideoQueueLimit()` で変更可） |
+
+---
+
 ## 8. グローバル関数
 
 ```cpp
@@ -2398,6 +2456,11 @@ resumePlayback() 呼び出し後:
 | `bool isPaused() const` | 一時停止中か否か |
 | `void setPlaybackSpeed(double speed)` | 再生速度設定（1.0=等速、0.5=半速、2.0=2倍速） |
 | `double getPlaybackPositionSeconds() const` | 現在再生位置（秒）をAudioマスタークロックで返す |
+| `PlaybackState getPlaybackState() const` | 現在の再生状態を `PlaybackState` 列挙値で返す |
+| `RealtimeStatistics getRealtimeStatistics() const` | リアルタイム再生中のパフォーマンス統計を返す |
+| `void resetRealtimeStatistics()` | 統計情報（droppedFrames / totalFrames 等）をリセットする |
+| `void setVideoQueueLimit(int maxPackets)` | 映像パケットキュー上限を設定する（デフォルト: 60） |
+| `void setAudioQueueLimit(int maxPackets)` | 音声パケットキュー上限を設定する（デフォルト: 60） |
 
 ```cpp
 engine.open("/path/to/video.mp4");
@@ -2420,6 +2483,115 @@ engine.resumePlayback();
 // 終了時
 engine.stopRealtimePlayback();
 ```
+
+### 再生状態の問い合わせ
+
+```cpp
+PlaybackState state = engine.getPlaybackState();
+```
+
+| 状態 | 意味 |
+|------|------|
+| `Idle` | 未開始 / 停止済み（`startRealtimePlayback()` 呼び出し前） |
+| `Playing` | 再生中（音声マスタークロック進行中） |
+| `Paused` | `pausePlayback()` による一時停止中 |
+| `Buffering` | パケットキューが空で映像デコードを待機中（ネットワーク遅延等） |
+| `EndOfStream` | ストリーム終端（再生完了）。`stopRealtimePlayback()` を呼ぶまで維持 |
+| `Error` | エラー状態 |
+
+**状態遷移:**
+```
+Idle → Playing（startRealtimePlayback()）
+Playing → Paused（pausePlayback()）
+Paused  → Playing（resumePlayback()）
+Playing → Buffering（自動: キュー空）
+Buffering → Playing（自動: キュー充填後）
+Playing → EndOfStream（自動: EOS 到達）
+任意状態 → Idle（stopRealtimePlayback()）
+```
+
+```cpp
+// UI スレッドからポーリング（例: 100ms 間隔）
+void updatePlayButton() {
+    switch (engine.getPlaybackState()) {
+        case PlaybackState::Playing:     btn->setIcon(pauseIcon);  break;
+        case PlaybackState::Paused:      btn->setIcon(playIcon);   break;
+        case PlaybackState::Buffering:   btn->setIcon(bufferIcon); break;
+        case PlaybackState::EndOfStream: onPlaybackFinished();     break;
+        default: break;
+    }
+}
+```
+
+### RealtimeStatistics（デバッグ・パフォーマンス監視）
+
+```cpp
+RealtimeStatistics stats = engine.getRealtimeStatistics();
+
+// フレームドロップ率の計算
+double dropRate = (stats.totalFrames > 0)
+    ? static_cast<double>(stats.droppedFrames) / (stats.totalFrames + stats.droppedFrames)
+    : 0.0;
+
+printf("FPS: %.1f  Dropped: %llu (%.1f%%)  DecodeTime: %.1fms  Latency: %.1fms\n",
+    stats.currentFps,
+    stats.droppedFrames,
+    dropRate * 100.0,
+    stats.decodeTimeAvgMs,
+    stats.avgLatencyMs);
+
+printf("Queue: V=%d/%d  A=%d/%d\n",
+    stats.videoQueueSize, stats.videoQueueLimit,
+    stats.audioQueueSize, stats.audioQueueLimit);
+
+// 新しい再生セッション開始時にリセット
+engine.resetRealtimeStatistics();
+```
+
+| フィールド | 説明 |
+|-----------|------|
+| `droppedFrames` | A/V 同期維持のためスキップしたフレーム数（映像が音声より遅れた場合） |
+| `totalFrames` | `VideoFrameCallback` に渡したフレーム総数 |
+| `decodeTimeAvgMs` | 映像デコード処理時間の指数移動平均 [ms]（α=0.1） |
+| `avgLatencyMs` | 映像提示タイミングと音声クロックの差の移動平均 [ms] |
+| `currentFps` | 直近1秒のフレームレート [fps] |
+| `videoQueueSize` / `audioQueueSize` | 現在のパケットキュー蓄積数 |
+| `videoQueueLimit` / `audioQueueLimit` | バックプレッシャ設定値（`setVideoQueueLimit()` で変更可） |
+
+### バックプレッシャ制御（フレームキュー上限管理）
+
+リアルタイム再生中に UI コールバックが重い場合、パケットキューが無制限に増加してメモリを消費する。
+`setVideoQueueLimit()` / `setAudioQueueLimit()` でキュー上限を制御することで、バックプレッシャをかけることができる。
+
+```cpp
+// デフォルト（通常用途）
+engine.setVideoQueueLimit(60);  // 約2秒分のバッファ（30fps 時）
+engine.setAudioQueueLimit(60);
+
+// UI が重い場合（メモリ節約・早期ドロップ）
+engine.setVideoQueueLimit(10);  // バッファを絞る → キューが満杯になると Demuxer が待機
+engine.setAudioQueueLimit(20);
+
+// 配信品質監視
+auto stats = engine.getRealtimeStatistics();
+if (stats.videoQueueSize >= stats.videoQueueLimit * 0.9) {
+    // キューが 90% 以上埋まっている → 処理が追いついていない
+    logWarning("Video queue near limit, consider reducing quality");
+}
+```
+
+**バックプレッシャの動作:**
+- キューが上限に達すると Demux スレッドが待機（コールバックが軽くなるまでブロック）
+- UI/コールバックが処理を終えるとキューに空きが生まれ Demux 再開
+- 上限を小さくしすぎると Demux 待機が増え、連続ドロップが発生する場合がある
+
+**推奨設定:**
+
+| 用途 | videoQueueLimit | audioQueueLimit |
+|------|----------------|----------------|
+| 通常再生（デフォルト） | 60 | 60 |
+| 軽量プレビュー | 10〜20 | 20 |
+| 高遅延ネットワーク | 120〜240 | 120 |
 
 ### 同期精度制御（リアルタイム再生と一体で使用）
 

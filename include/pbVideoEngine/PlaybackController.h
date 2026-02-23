@@ -125,6 +125,94 @@ public:
     bool isPaused() const;
 
     /**
+     * @brief 現在の再生状態を返す
+     *
+     * PlaybackState::Buffering は videoPacketQueue が空かつ EOS 未到達の場合。
+     * @return PlaybackState
+     */
+    PlaybackState getState() const;
+
+    /**
+     * @brief 現在の再生状態を返す（getState() の別名）
+     *
+     * スレッドセーフ。atomic な状態フラグから即座に返す。
+     * @return PlaybackState
+     */
+    PlaybackState getPlaybackState() const;
+
+    /**
+     * @brief リアルタイム再生の統計情報を返す
+     *
+     * droppedFrames / renderedFrames / avgDecodeTimeMs / avgLatencyMs /
+     * currentFps / videoQueueSize / audioQueueSize を含む。
+     * startRealtimePlayback() 後からの累積値。
+     * @return RealtimeStatistics
+     */
+    RealtimeStatistics getStatistics() const;
+
+    /**
+     * @brief リアルタイム再生の統計情報を返す（getStatistics() の別名）
+     *
+     * スレッドセーフ。デバッグ・パフォーマンス監視に使用する。
+     * @return RealtimeStatistics スナップショット
+     */
+    RealtimeStatistics getRealtimeStatistics() const;
+
+    /**
+     * @brief 統計カウンタをリセットする
+     *
+     * 計測区間をリセットしたい場合（例: シーク後）に呼ぶ。
+     */
+    void resetStatistics();
+
+    /**
+     * @brief 統計カウンタをリセットする（resetStatistics() の別名）
+     *
+     * 新しい再生セッション開始時などに使用する。
+     */
+    void resetRealtimeStatistics();
+
+    /**
+     * @brief 映像・音声パケットキューの上限を設定する（バックプレッシャ制御）
+     *
+     * UIが重い・コールバックが遅い場合にキューを小さくすると
+     * Demuxスレッドがブロックされ、メモリ使用量を抑制できる。
+     * デフォルトは映像・音声ともに 60 パケット。
+     *
+     * @param maxVideoPackets 映像キューの最大パケット数（1以上）
+     * @param maxAudioPackets 音声キューの最大パケット数（-1 で映像と同値）
+     */
+    void setFrameQueueLimit(int maxVideoPackets, int maxAudioPackets = -1);
+
+    /**
+     * @brief 映像パケットキューの上限を設定する（バックプレッシャ制御）
+     *
+     * デフォルト: 60 パケット。
+     * UIが重い場合は小さく（例: 10〜20）設定することで
+     * メモリ消費を抑えてフレームを積極的にドロップさせる。
+     *
+     * @param maxPackets キュー上限（1以上）
+     */
+    void setVideoQueueLimit(int maxPackets);
+
+    /**
+     * @brief 音声パケットキューの上限を設定する（バックプレッシャ制御）
+     *
+     * @param maxPackets キュー上限（1以上）
+     */
+    void setAudioQueueLimit(int maxPackets);
+
+    /**
+     * @brief 映像パケットキューの現在の上限を返す
+     */
+    int getVideoQueueLimit() const;
+
+    /**
+     * @brief 音声パケットキューの現在の上限を返す
+     */
+    int getAudioQueueLimit() const;
+
+    /**
      * @brief 再生速度を設定する
      * @param speed 1.0=等速、0.5=半速、2.0=2倍速
      */
