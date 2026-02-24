@@ -144,6 +144,11 @@ target_compile_definitions(pbVideoEngine PRIVATE
     PBVE_VERSION_PATCH=0
 )
 
+# Windows: M_PI等の数学定数を有効化
+if(WIN32)
+    target_compile_definitions(pbVideoEngine PRIVATE _USE_MATH_DEFINES)
+endif()
+
 if(PBVE_FORCE_SW)
     target_compile_definitions(pbVideoEngine PRIVATE PBVE_FORCE_SW=1)
 endif()
