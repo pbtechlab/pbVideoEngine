@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(pbVideoEngine VERSION 1.0.0 LANGUAGES CXX OBJCXX)
+if(APPLE)
+    project(pbVideoEngine VERSION 1.0.0 LANGUAGES CXX OBJCXX)
+else()
+    project(pbVideoEngine VERSION 1.0.0 LANGUAGES CXX)
+endif()
 
 # ============================================================
 # C++17 必須
@@ -178,7 +182,7 @@ if(APPLE)
     # FFmpeg ライブラリが混入していないことをビルド後に検証する
     # シェルスクリプト内でパイプや条件分岐を使うため外部スクリプトに委譲する
     add_custom_command(TARGET pbVideoEngine POST_BUILD
-        COMMAND ${CMAKE_SOURCE_DIR}/platform/mac/check_no_ffmpeg.sh
+        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/platform/mac/check_no_ffmpeg.sh
                 $<TARGET_FILE:pbVideoEngine>
         COMMENT "FFmpeg 非混入を検証中..."
     )
