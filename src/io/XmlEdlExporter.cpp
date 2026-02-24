@@ -20,6 +20,7 @@
 #include <sstream>
 #include <iomanip>
 #include <map>
+#include <algorithm>
 #include <cstdint>
 
 namespace pbve {
