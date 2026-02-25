@@ -30,7 +30,17 @@ struct RawPacket {
     bool isKeyFrame = false;
     std::vector<uint8_t> data;
 
-    bool isValid() const { return streamIndex >= 0 && !data.empty(); }
+    /// デコード済みピクセルバッファ（AVFoundation NV12 デコードモード時に使用）
+    /// macOS では CVPixelBufferRef、Windows では未使用
+    std::shared_ptr<void> pixelBufferRef;
+
+    /// デコード済み音声情報（AVFoundation PCM デコードモード時に使用）
+    /// 0 = 未デコード圧縮データ、>0 = data が Float32 平面 PCM（FLTP）でデコード済み
+    int audioNumSamples = 0;
+    int audioChannels = 0;
+    int audioSampleRate = 0;
+
+    bool isValid() const { return streamIndex >= 0 && (!data.empty() || pixelBufferRef != nullptr); }
 };
 
 /**

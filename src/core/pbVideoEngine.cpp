@@ -31,6 +31,7 @@
 #include "pbVideoEngine/BackgroundExporter.h"
 #include "providers/ProviderFactory.h"
 
+#include <iostream>
 #include <sstream>
 #include <mutex>
 #include <thread>
@@ -375,7 +376,9 @@ BackendPolicy pbVideoEngine::getBackendPolicy() const {
 // ============================================================
 
 bool pbVideoEngine::open(const std::string& path) {
+    std::cerr << "[PBVE] open() mutex ロック前" << std::endl;
     PbveGuard guard(m_impl->mutex, [this]{ m_impl->flushLogs(); });
+    std::cerr << "[PBVE] open() mutex ロック取得" << std::endl;
 
     if (m_impl->isOpen) {
         close();
@@ -395,13 +398,16 @@ bool pbVideoEngine::open(const std::string& path) {
     m_impl->log(LogLevel::Info, "Opening: " + effectivePath);
 
     // 1. デマルチプレクス開始
+    std::cerr << "[PBVE] demuxer->open() 前" << std::endl;
     if (!m_impl->demuxer->open(effectivePath)) {
         m_impl->setError(m_impl->demuxer->getLastError(), "Demuxer open failed: " + effectivePath);
         return false;
     }
+    std::cerr << "[PBVE] demuxer->open() 後" << std::endl;
 
     auto info = m_impl->demuxer->getStreamInfo();
     m_impl->timeline->init(info);
+    std::cerr << "[PBVE] timeline->init() 後 hasVideo=" << info.hasVideo() << " hasAudio=" << info.hasAudio() << std::endl;
 
     // 2. HWアクセル初期化（優先順に試行）
     auto& hwMgr = *m_impl->hwAccelMgr;
@@ -1023,16 +1029,34 @@ bool pbVideoEngine::exportRange(
     std::unique_ptr<VideoEncoder> vEncoder;
     if (info.hasVideo() && !profile.copyVideoStream) {
         vEncoder = std::make_unique<VideoEncoder>();
-        if (!vEncoder->init(profile.video, m_impl->hwAccelMgr.get())) {
+
+        // width/height が 0 の場合はソース動画のストリーム情報から自動取得
+        VideoEncodeSettings videoSettings = profile.video;
+        if (!info.videoStreams.empty()) {
+            const auto& vsi = info.videoStreams[0];
+            if (videoSettings.width  <= 0) videoSettings.width  = vsi.width;
+            if (videoSettings.height <= 0) videoSettings.height = vsi.height;
+            // フレームレートも未指定ならソースから引き継ぐ
+            if (videoSettings.frameRate.num <= 0 || videoSettings.frameRate.den <= 0) {
+                videoSettings.frameRate = vsi.frameRate;
+            }
+        }
+
+        if (!vEncoder->init(videoSettings, m_impl->hwAccelMgr.get())) {
             m_impl->setError(PbveError::EncodeFailed, "Video encoder init failed");
             return false;
         }
         m_impl->log(LogLevel::Info, "Video encoder: " + vEncoder->getEncoderName());
     }
 
+    // 外部音声バッファが設定されているか（シーケンスのオーディオをミックスするモード）
+    const bool useExternalAudio = !profile.externalAudioData.empty()
+                                  && profile.externalAudioChannels > 0
+                                  && !profile.externalAudioData[0].empty();
+
     // --- 音声エンコーダ（失敗は非致命的: audio なしで続行）---
     std::unique_ptr<AudioEncoder> aEncoder;
-    if (info.hasAudio() && !profile.copyAudioStream) {
+    if ((info.hasAudio() || useExternalAudio) && !profile.copyAudioStream) {
         aEncoder = std::make_unique<AudioEncoder>();
         if (!aEncoder->init(profile.audio)) {
             m_impl->log(LogLevel::Warning,
@@ -1050,6 +1074,16 @@ bool pbVideoEngine::exportRange(
         return false;
     }
 
+    // 外部音声バッファ使用時: ビデオループ開始前に音声 input を Muxer に事前登録する
+    // （AVFoundation では startWriting 後に input を追加できないため必須）
+    if (useExternalAudio && aEncoder) {
+        const int sr  = profile.externalAudioSampleRate > 0
+                        ? profile.externalAudioSampleRate : profile.audio.sampleRate;
+        const int ch  = profile.externalAudioChannels;
+        const int bps = profile.audio.bitrate > 0 ? profile.audio.bitrate : 128000;
+        muxer->preallocateAudioTrack(sr, ch, bps);
+    }
+
     // --- シーク ---
     seekToPts(startPts);
 
@@ -1064,7 +1098,8 @@ bool pbVideoEngine::exportRange(
 
     // --- デコード→エンコードループ ---
     bool videoDone = !info.hasVideo() || !vEncoder;
-    bool audioDone = !info.hasAudio() || !aEncoder;
+    // 外部音声バッファ使用時は元ビデオの音声ストリームをスキップする
+    bool audioDone = !info.hasAudio() || !aEncoder || useExternalAudio;
 
     const auto videoIdx = info.defaultVideoStreamIndex;
     const auto audioIdx = info.defaultAudioStreamIndex;
@@ -1079,7 +1114,9 @@ bool pbVideoEngine::exportRange(
 
     while (!(videoDone && audioDone)) {
         auto pkt = m_impl->demuxer->readNextPacket();
-        if (!pkt.isValid()) break;
+        if (!pkt.isValid()) {
+            break;
+        }
 
         // 動画終端チェック
         if (pkt.streamIndex == videoIdx && !videoDone && pkt.pts >= endPts) {
@@ -1149,6 +1186,51 @@ bool pbVideoEngine::exportRange(
         }
     }
 
+    // --- 外部音声バッファのエンコード（シーケンスのオーディオをビデオにミックス）---
+    if (useExternalAudio && aEncoder) {
+        const int numCh      = profile.externalAudioChannels;
+        const int sr         = profile.externalAudioSampleRate > 0 ? profile.externalAudioSampleRate : 44100;
+        const int totalSamps = static_cast<int>(profile.externalAudioData[0].size());
+        const int chunkSize  = 1024;
+        TimeBase  extTb      = {1, sr};
+        // 音声 PTS をビデオの開始時刻（startPts の秒換算）に合わせてオフセットする
+        // こうすることで AVAssetWriter 内でビデオと音声の時刻が一致する
+        const double startSec = ptsToSeconds(startPts, videoTb);
+        int64_t extPts = static_cast<int64_t>(startSec * sr);
+
+        for (int offset = 0; offset < totalSamps; offset += chunkSize) {
+            const int actual = std::min(chunkSize, totalSamps - offset);
+
+            // Float32 平面 PCM → S16 インターリーブ変換
+            std::vector<uint8_t> s16Buf(static_cast<size_t>(actual * numCh) * sizeof(int16_t));
+            auto* dst = reinterpret_cast<int16_t*>(s16Buf.data());
+            for (int i = 0; i < actual; ++i) {
+                for (int ch = 0; ch < numCh; ++ch) {
+                    float v = (ch < static_cast<int>(profile.externalAudioData.size()))
+                              ? profile.externalAudioData[ch][offset + i] : 0.0f;
+                    v = std::max(-1.0f, std::min(1.0f, v));
+                    dst[i * numCh + ch] = static_cast<int16_t>(v * 32767.0f);
+                }
+            }
+
+            AudioFrame frame;
+            frame.pts        = extPts;
+            frame.timeBase   = extTb;
+            frame.sampleRate = sr;
+            frame.channels   = numCh;
+            frame.numSamples = actual;
+            frame.format     = SampleFormat::S16;
+            frame.data.resize(1);
+            frame.data[0] = std::move(s16Buf);
+
+            auto encoded = aEncoder->encode(frame);
+            if (encoded.isValid()) {
+                muxer->writePacket(encoded);
+            }
+            extPts += actual;
+        }
+    }
+
     // --- ドレイン ---
     if (vEncoder) {
         while (true) {
@@ -1164,7 +1246,6 @@ bool pbVideoEngine::exportRange(
             muxer->writePacket(ep);
         }
     }
-
     if (!muxer->finalize()) {
         m_impl->setError(PbveError::IoError, "Muxer finalize failed");
         return false;

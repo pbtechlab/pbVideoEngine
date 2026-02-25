@@ -191,6 +191,13 @@ public:
      */
     bool finalize();
 
+    /**
+     * @brief 外部音声バッファ使用時に音声入力スロットを事前登録する
+     * writePacket より前（writeHeader の後）に呼ぶこと
+     * macOS: AVAssetWriter の startWriting 前に audioInput を追加するために使用
+     */
+    void preallocateAudioTrack(int sampleRate, int channels, int bitrate = 128000);
+
     void* getFormatContext() const;
     void close();
     PbveError getLastError() const;

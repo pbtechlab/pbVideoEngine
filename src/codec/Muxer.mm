@@ -47,13 +47,18 @@ struct Muxer::Impl {
     AVAssetWriterInput* videoInput = nil;
     AVAssetWriterInput* audioInput = nil;
     bool sessionStarted = false;
+    bool writingStarted = false;  ///< startWriting を一度だけ呼ぶためのフラグ
 
     // A/V 混在時のセッション開始時刻管理
-    // 両トラックが追加されてから最小 PTS で startSessionAtSourceTime を呼ぶ
-    BOOL awaitingSessionStart = NO;            ///< セッション開始待ち
-    CMTime pendingSessionStartTime = kCMTimeInvalid;  ///< 現在までに確認した最小 PTS
-    BOOL videoInputAdded = NO;                 ///< videoInput が追加済みか
-    BOOL audioInputAdded = NO;                 ///< audioInput が追加済みか
+    CMTime pendingSessionStartTime = kCMTimeInvalid;
+    BOOL videoInputAdded = NO;
+    BOOL audioInputAdded = NO;
+
+    // 外部音声トラック事前登録（preallocateAudioTrack で設定）
+    BOOL pendingAudioTrack = NO;
+    int  pendingAudioSampleRate = 44100;
+    int  pendingAudioChannels   = 2;
+    int  pendingAudioBitrate    = 128000;
 
     // 最初の writePacket 時にどのトラックが必要かを判断するために使う
     // -1 = まだ不明、0 = video-only, 1 = audio-only, 2 = A/V 両方
@@ -76,6 +81,14 @@ bool Muxer::open(const std::string& outputPath, const std::string& formatName) {
 bool Muxer::writeHeader() {
     m_impl->headerWritten = true;
     return true;
+}
+
+void Muxer::preallocateAudioTrack(int sampleRate, int channels, int bitrate) {
+    auto& impl = *m_impl;
+    impl.pendingAudioTrack       = YES;
+    impl.pendingAudioSampleRate  = sampleRate  > 0 ? sampleRate  : 44100;
+    impl.pendingAudioChannels    = channels    > 0 ? channels    : 2;
+    impl.pendingAudioBitrate     = bitrate     > 0 ? bitrate     : 128000;
 }
 
 bool Muxer::writePacket(const EncodedPacket& packet) {
@@ -112,10 +125,34 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
                                                            error:&err];
             }
             if (!impl.writer) {
-                // NSError の詳細をログ出力してから PbveError にセット
                 NSLog(@"[Muxer] AVAssetWriter 初期化失敗: %@", err.localizedDescription);
                 impl.lastError = PbveError::IoError;
                 return false;
+            }
+
+            // 事前登録が要求されている場合、startWriting 前に音声 input を追加する
+            // （startWriting 後は canAddInput が false を返すため必ずここで行う）
+            if (impl.pendingAudioTrack && !impl.audioInput) {
+                NSDictionary* audioSettings = @{
+                    AVFormatIDKey:           @(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey:         @(impl.pendingAudioSampleRate),
+                    AVNumberOfChannelsKey:   @(impl.pendingAudioChannels),
+                    AVEncoderBitRateKey:     @(impl.pendingAudioBitrate),
+                };
+                AVAssetWriterInput* aInput =
+                    [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                      outputSettings:audioSettings];
+                if (aInput && [impl.writer canAddInput:aInput]) {
+                    aInput.expectsMediaDataInRealTime = NO;
+                    [impl.writer addInput:aInput];
+                    impl.audioInput = [aInput retain];
+                    impl.audioInputAdded = YES;
+                    NSLog(@"[Muxer] 音声 input を事前登録: SR=%d ch=%d bps=%d",
+                          impl.pendingAudioSampleRate, impl.pendingAudioChannels, impl.pendingAudioBitrate);
+                } else {
+                    NSLog(@"[Muxer] 音声 input の事前登録に失敗");
+                }
+                impl.pendingAudioTrack = NO;
             }
         }
 
@@ -123,12 +160,19 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
         AVAssetWriterInput** inputSlot =
             (mediaType == kCMMediaType_Video) ? &impl.videoInput : &impl.audioInput;
         if (!*inputSlot) {
+            // startWriting 前かどうかを確認（後なら canAddInput は false を返す）
+            if (impl.writingStarted) {
+                NSLog(@"[Muxer] startWriting 後に input を追加しようとしました（不可）");
+                impl.lastError = PbveError::IoError;
+                return false;
+            }
             AVMediaType avMediaType = (mediaType == kCMMediaType_Video) ? AVMediaTypeVideo : AVMediaTypeAudio;
             AVAssetWriterInput* input =
                 [AVAssetWriterInput assetWriterInputWithMediaType:avMediaType
                                                    outputSettings:nil
                                                  sourceFormatHint:fmt];
             if (!input || ![impl.writer canAddInput:input]) {
+                NSLog(@"[Muxer] canAddInput 失敗 (mediaType=%u)", mediaType);
                 impl.lastError = PbveError::IoError;
                 return false;
             }
@@ -136,7 +180,6 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             [impl.writer addInput:input];
             *inputSlot = [input retain];
 
-            // どちらの input が追加されたかを記録する
             if (mediaType == kCMMediaType_Video) {
                 impl.videoInputAdded = YES;
             } else {
@@ -144,37 +187,31 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             }
         }
 
-        // セッション未開始の場合は startWriting → startSession を行う
-        if (!impl.sessionStarted) {
+        // startWriting を一度だけ呼ぶ
+        if (!impl.writingStarted) {
             if (![impl.writer startWriting]) {
                 NSLog(@"[Muxer] AVAssetWriter startWriting 失敗: %@",
                       impl.writer.error.localizedDescription);
                 impl.lastError = PbveError::IoError;
                 return false;
             }
+            impl.writingStarted = true;
+        }
 
-            // A/V 両方が必要かどうかを確認し、セッション開始 PTS を決定する。
-            // 最初のサンプルの PTS を pendingSessionStartTime に保存し、
-            // 両方の input が揃ったタイミングで startSessionAtSourceTime を呼ぶ。
+        // セッション開始: 最初のパケットの PTS を基準とする
+        if (!impl.sessionStarted) {
             const CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sample);
-
-            if (CMTIME_IS_INVALID(impl.pendingSessionStartTime)) {
+            if (CMTIME_IS_INVALID(impl.pendingSessionStartTime) ||
+                CMTimeCompare(samplePts, impl.pendingSessionStartTime) < 0) {
                 impl.pendingSessionStartTime = samplePts;
-            } else {
-                // より小さい PTS を採用する（A/V 同期の基準を揃える）
-                if (CMTimeCompare(samplePts, impl.pendingSessionStartTime) < 0) {
-                    impl.pendingSessionStartTime = samplePts;
-                }
             }
-
-            // video-only: videoInput が追加されたら即座に開始
-            // audio-only: audioInput が追加されたら即座に開始
-            // A/V 両方: 両方の input が追加された後に開始
+            // 全 input が揃っているか確認してからセッション開始
             const BOOL videoReady = impl.videoInputAdded;
             const BOOL audioReady = impl.audioInputAdded;
-            const BOOL bothExpected = (videoReady && audioReady);
-            // どちらか一方しか使わない場合は今のサンプルで開始する
-            if (bothExpected || (!videoReady && audioReady) || (videoReady && !audioReady)) {
+            // video のみ or audio のみ or 両方揃った場合にセッション開始
+            if ((videoReady && !impl.pendingAudioTrack && !audioReady) ||
+                (!videoReady && audioReady) ||
+                (videoReady && audioReady)) {
                 if (!CMTIME_IS_INVALID(impl.pendingSessionStartTime)) {
                     [impl.writer startSessionAtSourceTime:impl.pendingSessionStartTime];
                     impl.sessionStarted = true;
@@ -195,9 +232,25 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             return false;
         }
 
+        CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sample);
+        NSLog(@"[Muxer] appendSampleBuffer PTS=%.6f data=%zu bytes",
+              CMTIME_IS_NUMERIC(samplePts) ? CMTimeGetSeconds(samplePts) : -1.0,
+              CMBlockBufferGetDataLength(CMSampleBufferGetDataBuffer(sample)));
+
         if (![input appendSampleBuffer:sample]) {
-            NSLog(@"[Muxer] appendSampleBuffer 失敗: %@",
-                  impl.writer.error.localizedDescription);
+            NSLog(@"[Muxer] appendSampleBuffer 失敗: %@ (code=%ld domain=%@)",
+                  impl.writer.error.localizedDescription,
+                  (long)impl.writer.error.code,
+                  impl.writer.error.domain);
+            impl.lastError = PbveError::IoError;
+            return false;
+        }
+        // appendSampleBuffer が YES を返しても writer が failed になる場合がある（非同期）
+        if (impl.writer.status == AVAssetWriterStatusFailed) {
+            NSLog(@"[Muxer] appendSampleBuffer 後 writer failed: %@ (code=%ld domain=%@)",
+                  impl.writer.error.localizedDescription,
+                  (long)impl.writer.error.code,
+                  impl.writer.error.domain);
             impl.lastError = PbveError::IoError;
             return false;
         }
@@ -245,9 +298,12 @@ bool Muxer::finalize() {
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
 
             if (impl.writer.status != AVAssetWriterStatusCompleted) {
-                NSLog(@"[Muxer] finalize 失敗 (status=%ld): %@",
+                NSLog(@"[Muxer] finalize 失敗 (status=%ld): %@\n  code=%ld domain=%@\n  userInfo=%@",
                       (long)impl.writer.status,
-                      impl.writer.error.localizedDescription);
+                      impl.writer.error.localizedDescription,
+                      (long)impl.writer.error.code,
+                      impl.writer.error.domain,
+                      impl.writer.error.userInfo);
                 impl.lastError = PbveError::IoError;
                 return false;
             }
@@ -289,14 +345,14 @@ void Muxer::close() {
         impl.writer = nil;
     }
     impl.sessionStarted = false;
+    impl.writingStarted = false;
     impl.nativeMode = false;
     impl.headerWritten = false;
 
-    // セッション開始待ちフラグをリセット
-    impl.awaitingSessionStart = NO;
     impl.pendingSessionStartTime = kCMTimeInvalid;
     impl.videoInputAdded = NO;
     impl.audioInputAdded = NO;
+    impl.pendingAudioTrack = NO;
     impl.expectedTrackMask = -1;
 }
 

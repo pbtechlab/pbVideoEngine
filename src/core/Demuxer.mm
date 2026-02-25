@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -108,15 +109,6 @@ static void appendBigEndianLength(std::vector<uint8_t>& dst, uint32_t len, int b
     }
 }
 
-static bool isProbablyAnnexB(const std::vector<uint8_t>& data) {
-    if (data.size() < 4) return false;
-    for (size_t i = 0; i + 3 < data.size() && i < 16; ++i) {
-        if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) return true;
-        if (i + 4 < data.size() && data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 && data[i + 3] == 0x01) return true;
-    }
-    return false;
-}
-
 struct PendingSample {
     CMSampleBufferRef sample = nullptr;
     int streamIndex = -1;
@@ -203,15 +195,35 @@ struct Demuxer::Impl {
         }
 
         if (videoTrack) {
-            videoOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:videoTrack outputSettings:nil];
-            videoOutput.alwaysCopiesSampleData = YES;
+            // outputSettings に NV12 を指定して AVFoundation にデコードを任せる。
+            // nil（生圧縮パケット）では Open GOP / B フレームで参照フレームが揃わず
+            // kVTVideoDecoderBadDataErr (-12909) が発生するため、このモードを使用する。
+            NSDictionary* videoOutputSettings = @{
+                (NSString*)kCVPixelBufferPixelFormatTypeKey:
+                    @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            };
+            videoOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:videoTrack
+                                                           outputSettings:videoOutputSettings];
+            videoOutput.alwaysCopiesSampleData = NO;
             if ([reader canAddOutput:videoOutput]) {
                 [reader addOutput:videoOutput];
             }
         }
         if (audioTrack) {
-            audioOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:audioTrack outputSettings:nil];
-            audioOutput.alwaysCopiesSampleData = YES;
+            // outputSettings に S16 インターリーブ PCM を指定して AVFoundation 側でデコードする。
+            // nil（生圧縮データ）を使うと AudioConverter 経由での AAC デコードが
+            // 不安定になるため、動画と同様に AVFoundation にデコードを任せる。
+            // S16 インターリーブは AudioEncoder の入力フォーマットと一致する。
+            NSDictionary* audioOutputSettings = @{
+                AVFormatIDKey: @(kAudioFormatLinearPCM),
+                AVLinearPCMBitDepthKey: @16,
+                AVLinearPCMIsFloatKey: @NO,
+                AVLinearPCMIsNonInterleaved: @NO,
+                AVLinearPCMIsBigEndianKey: @NO,
+            };
+            audioOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:audioTrack
+                                                           outputSettings:audioOutputSettings];
+            audioOutput.alwaysCopiesSampleData = NO;
             if ([reader canAddOutput:audioOutput]) {
                 [reader addOutput:audioOutput];
             }
@@ -513,18 +525,47 @@ struct Demuxer::Impl {
             }
         }
 
-        rp.data = extractBlockBufferBytes(p.sample);
-        if (p.streamIndex == defaultVideoIdx && !cachedInfo.videoStreams.empty()) {
-            const auto& vsi = cachedInfo.videoStreams[0];
-            if (!isProbablyAnnexB(rp.data) && vsi.nalLengthSize > 0) {
-                // length-prefix 形式のままプロバイダに渡す（nalLengthSize を使って変換）
-                // 境界チェック: data が nalLengthSize より小さい場合は AnnexB 変換をスキップ
-                if (rp.data.size() < static_cast<size_t>(vsi.nalLengthSize)) {
-                    NSLog(@"[pbve] toRawPacket: video data (%zu bytes) smaller than "
-                           "nalLengthSize=%d, skipping AnnexB check",
-                          rp.data.size(), vsi.nalLengthSize);
-                }
+        if (p.streamIndex == defaultVideoIdx) {
+            // NV12 デコードモード: CMSampleBuffer に CVPixelBufferRef が入っている
+            CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(p.sample);
+            if (imageBuffer) {
+                // CVPixelBufferRef を shared_ptr で管理して RawPacket に格納する
+                CVPixelBufferRef pb = reinterpret_cast<CVPixelBufferRef>(imageBuffer);
+                CVPixelBufferRetain(pb);
+                rp.pixelBufferRef = std::shared_ptr<void>(pb, [](void* ptr) {
+                    if (ptr) CVPixelBufferRelease(reinterpret_cast<CVPixelBufferRef>(ptr));
+                });
+                // data は空のまま（pixelBufferRef で代替）
+            } else {
+                // NV12 デコード失敗時のフォールバック: 生データを取り出す
+                rp.data = extractBlockBufferBytes(p.sample);
             }
+        } else if (p.streamIndex == defaultAudioIdx) {
+            // PCM デコードモード: CMSampleBuffer に S16 インターリーブ PCM が入っている
+            CMItemCount numSamples = CMSampleBufferGetNumSamples(p.sample);
+            // S16 インターリーブは mNumberBuffers == 1 のバッファに全チャンネルが入る
+            AudioBufferList abl;
+            CMBlockBufferRef blockBuf = nil;
+            OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                p.sample, nullptr, &abl, sizeof(abl), nullptr, nullptr,
+                kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &blockBuf);
+            if (st == noErr && abl.mNumberBuffers > 0 && abl.mBuffers[0].mData) {
+                const size_t dataBytes = abl.mBuffers[0].mDataByteSize;
+                rp.data.assign(
+                    static_cast<const uint8_t*>(abl.mBuffers[0].mData),
+                    static_cast<const uint8_t*>(abl.mBuffers[0].mData) + dataBytes);
+                rp.audioNumSamples = static_cast<int>(numSamples);
+                rp.audioChannels   = !cachedInfo.audioStreams.empty()
+                                     ? cachedInfo.audioStreams[0].channels : 2;
+                rp.audioSampleRate = !cachedInfo.audioStreams.empty()
+                                     ? cachedInfo.audioStreams[0].sampleRate : 0;
+            } else {
+                // デコード失敗: 生データにフォールバック
+                rp.data = extractBlockBufferBytes(p.sample);
+            }
+            if (blockBuf) CFRelease(blockBuf);
+        } else {
+            rp.data = extractBlockBufferBytes(p.sample);
         }
 
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(p.sample, false);
@@ -546,7 +587,13 @@ Demuxer::~Demuxer() { close(); }
 
 bool Demuxer::open(const std::string& path) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    close();
+    // close() をここで直接呼ぶとデッドロック（close()も同じmutexをロックするため）
+    // close() の内部処理を展開して呼ぶ
+    m_impl->opened = false;
+    m_impl->cachedInfo = {};
+    m_impl->defaultVideoIdx = -1;
+    m_impl->defaultAudioIdx = -1;
+    m_impl->closeAll();
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -597,29 +644,44 @@ RawPacket Demuxer::readNextPacket() {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     if (!m_impl->opened || !m_impl->reader) return {};
 
-    m_impl->ensurePending(m_impl->videoOutput);
-    m_impl->ensurePending(m_impl->audioOutput);
+    // 0バイトのビデオパケットをスキップするためにループする
+    // （AVFoundation が空のサンプルを返すことがあり、EOS と誤認識されるのを防ぐ）
+    static constexpr int kMaxSkipCount = 32;
+    for (int skipCount = 0; skipCount < kMaxSkipCount; ++skipCount) {
+        m_impl->ensurePending(m_impl->videoOutput);
+        m_impl->ensurePending(m_impl->audioOutput);
 
-    if (!m_impl->pendingVideo && !m_impl->pendingAudio) {
-        return {};
-    }
+        if (!m_impl->pendingVideo && !m_impl->pendingAudio) {
+            return {};
+        }
 
-    bool takeVideo = false;
-    if (m_impl->pendingVideo && !m_impl->pendingAudio) {
-        takeVideo = true;
-    } else if (m_impl->pendingVideo && m_impl->pendingAudio) {
-        takeVideo = CMTimeCompare(Impl::ptsOf(m_impl->pendingVideo->sample), Impl::ptsOf(m_impl->pendingAudio->sample)) <= 0;
-    }
+        bool takeVideo = false;
+        if (m_impl->pendingVideo && !m_impl->pendingAudio) {
+            takeVideo = true;
+        } else if (m_impl->pendingVideo && m_impl->pendingAudio) {
+            takeVideo = CMTimeCompare(Impl::ptsOf(m_impl->pendingVideo->sample), Impl::ptsOf(m_impl->pendingAudio->sample)) <= 0;
+        }
 
-    RawPacket pkt;
-    if (takeVideo) {
-        pkt = m_impl->toRawPacket(*m_impl->pendingVideo);
-        m_impl->pendingVideo.reset();
-    } else {
-        pkt = m_impl->toRawPacket(*m_impl->pendingAudio);
-        m_impl->pendingAudio.reset();
+        RawPacket pkt;
+        if (takeVideo) {
+            pkt = m_impl->toRawPacket(*m_impl->pendingVideo);
+            m_impl->pendingVideo.reset();
+            // NV12 デコードモードでは pixelBufferRef が有効であれば data は空でよい。
+            // それ以外で data も pixelBufferRef も空の場合はスキップして次を読む。
+            if (pkt.data.empty() && !pkt.pixelBufferRef) {
+                NSLog(@"[pbve] readNextPacket: skipping empty video packet (pts=%lld), retrying",
+                      (long long)pkt.pts);
+                continue;
+            }
+        } else {
+            pkt = m_impl->toRawPacket(*m_impl->pendingAudio);
+            m_impl->pendingAudio.reset();
+        }
+        return pkt;
     }
-    return pkt;
+    // 最大スキップ回数に達した場合は EOS として扱う
+    NSLog(@"[pbve] readNextPacket: too many empty video packets, treating as EOS");
+    return {};
 }
 
 bool Demuxer::seekToPts(int streamIndex, int64_t pts) {

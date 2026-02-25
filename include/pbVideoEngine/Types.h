@@ -562,6 +562,12 @@ struct ExportProfile {
     bool copyVideoStream = false;   ///< 動画ストリームをコピー（再エンコードなし）
     bool copyAudioStream = false;   ///< 音声ストリームをコピー
     bool fastStart = true;          ///< MP4 faststart（moov atomを先頭に）
+
+    /// 外部音声PCMバッファ（設定時は元ビデオの音声の代わりに使用）
+    /// FLTP形式: externalAudioData[ch][sample] = Float32
+    std::vector<std::vector<float>> externalAudioData;
+    int externalAudioChannels = 0;
+    int externalAudioSampleRate = 0;
 };
 
 // ============================================================

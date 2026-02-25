@@ -26,6 +26,7 @@
 #define CLSID_MSH265EncoderMFT CLSID_CMSH265EncoderMFT
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -390,6 +391,8 @@ public:
         if (transform_) {
             transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
+        // フラッシュ時はキューも破棄する
+        decodedQueue_.clear();
     }
 
     VideoFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
@@ -411,13 +414,23 @@ public:
             return {};
         }
 
-        return pullOneOutputFrame();
+        // デコード結果を PTS 順キューに挿入してから先頭を返す（B フレーム対策）
+        VideoFrame decoded = pullOneOutputFrame();
+        if (decoded.isValid()) {
+            insertSortedByPts(decoded);
+        }
+        return popFrontDecoded();
     }
 
     VideoFrame drain() override {
         if (!transform_) return {};
         transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        return pullOneOutputFrame();
+        // ドレイン時もキューを経由して PTS 順を保証する
+        VideoFrame decoded = pullOneOutputFrame();
+        if (decoded.isValid()) {
+            insertSortedByPts(decoded);
+        }
+        return popFrontDecoded();
     }
 
     HwAccelType getActiveHwAccel() const override { return activeHwAccel_; }
@@ -434,9 +447,28 @@ public:
         dxgiDeviceManager_.Reset();
         d3dDevice_.Reset();
         activeHwAccel_ = HwAccelType::None;
+        decodedQueue_.clear();
     }
 
 private:
+    /// PTS 順を維持して decodedQueue_ に挿入する（B フレーム対策）
+    void insertSortedByPts(const VideoFrame& frame) {
+        auto it = std::lower_bound(
+            decodedQueue_.begin(), decodedQueue_.end(), frame,
+            [](const VideoFrame& a, const VideoFrame& b) {
+                return a.pts < b.pts;
+            });
+        decodedQueue_.insert(it, frame);
+    }
+
+    /// decodedQueue_ の先頭フレームを取り出して返す
+    VideoFrame popFrontDecoded() {
+        if (decodedQueue_.empty()) return {};
+        VideoFrame front = decodedQueue_.front();
+        decodedQueue_.pop_front();
+        return front;
+    }
+
     VideoFrame pullOneOutputFrame() {
         if (!transform_) return {};
 
@@ -519,6 +551,8 @@ private:
     int width_ = 0;
     int height_ = 0;
     GUID outputSubtype_ = GUID_NULL;
+    /// PTS 順ソート済みデコード済みフレームキュー（B フレーム対策）
+    std::deque<VideoFrame> decodedQueue_;
 };
 
 class WinVideoEncoderProvider final : public INativeVideoEncoder {

@@ -9,6 +9,7 @@
 #include <AudioToolbox/AudioToolbox.h>  // AudioConverter (AAC エンコード/デコード)
 
 #include <arpa/inet.h>   // htonl
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -328,6 +329,12 @@ public:
     }
 
     VideoFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
+        // NV12 デコードモード: Demuxer が AVFoundation でデコードした CVPixelBufferRef を渡してくる
+        if (packet.pixelBufferRef) {
+            auto pb = reinterpret_cast<CVPixelBufferRef>(packet.pixelBufferRef.get());
+            return pixelBufferToVideoFrame(pb, packet.pts);
+        }
+
         if (!session_ || !formatDesc_ || packet.data.empty()) {
             lastError_ = PbveError::DecodeFailed;
             return {};
@@ -413,6 +420,8 @@ public:
 
         if (status != noErr) {
             delete sourcePts;
+            fprintf(stderr, "[VT] VTDecompressionSessionDecodeFrame 失敗: status=%d pts=%lld\n",
+                    (int)status, (long long)packet.pts);
             lastError_ = PbveError::DecodeFailed;
             return {};
         }
@@ -468,6 +477,11 @@ private:
 
         std::unique_ptr<int64_t> ptsHolder(static_cast<int64_t*>(sourceFrameRefCon));
         if (!self || status != noErr || !imageBuffer) {
+            int64_t pts = ptsHolder ? *ptsHolder : -1;
+            if (status != noErr) {
+                fprintf(stderr, "[VT] decompressionCallback エラー: status=%d pts=%lld\n",
+                        (int)status, (long long)pts);
+            }
             return;
         }
 
@@ -479,7 +493,56 @@ private:
         item.pts = ptsHolder ? *ptsHolder : 0;
 
         std::lock_guard<std::mutex> lock(self->queueMutex_);
-        self->decodedQueue_.push_back(item);
+        // PTS 順を維持して挿入する（B フレーム対策）
+        auto it = std::lower_bound(
+            self->decodedQueue_.begin(), self->decodedQueue_.end(), item,
+            [](const DecodedPixelBuffer& a, const DecodedPixelBuffer& b) {
+                return a.pts < b.pts;
+            });
+        self->decodedQueue_.insert(it, item);
+    }
+
+    /// CVPixelBufferRef と PTS から VideoFrame を構築するヘルパー
+    VideoFrame pixelBufferToVideoFrame(CVPixelBufferRef pb, int64_t pts) {
+        if (!pb) return {};
+
+        const size_t planeCount = CVPixelBufferGetPlaneCount(pb);
+        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+
+        auto owner = std::make_shared<OwnedPlanes>();
+        VideoFrame out;
+        out.pts = pts;
+        out.timeBase = streamTimeBase_;
+        out.width = static_cast<int>(CVPixelBufferGetWidth(pb));
+        out.height = static_cast<int>(CVPixelBufferGetHeight(pb));
+
+        if (planeCount >= 2) {
+            out.format = PixelFormat::NV12;
+            owner->planes.resize(2);
+            const uint8_t* yBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+            const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            const size_t yHeight = CVPixelBufferGetHeightOfPlane(pb, 0);
+            owner->planes[0].assign(yBase, yBase + yStride * yHeight);
+            const uint8_t* uvBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+            const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            const size_t uvHeight = CVPixelBufferGetHeightOfPlane(pb, 1);
+            owner->planes[1].assign(uvBase, uvBase + uvStride * uvHeight);
+            out.data = {owner->planes[0].data(), owner->planes[1].data()};
+            out.linesize = {static_cast<int>(yStride), static_cast<int>(uvStride)};
+        } else {
+            out.format = PixelFormat::BGRA;
+            owner->planes.resize(1);
+            const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+            const size_t stride = CVPixelBufferGetBytesPerRow(pb);
+            const size_t height = CVPixelBufferGetHeight(pb);
+            owner->planes[0].assign(base, base + stride * height);
+            out.data = {owner->planes[0].data()};
+            out.linesize = {static_cast<int>(stride)};
+        }
+
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        out.hwFrameRef = owner;
+        return out;
     }
 
     /// デコード済みキューから VideoFrame を取り出す
@@ -496,51 +559,8 @@ private:
 
         if (!item.pixelBuffer) return {};
 
-        const size_t planeCount = CVPixelBufferGetPlaneCount(item.pixelBuffer);
-        CVPixelBufferLockBaseAddress(item.pixelBuffer, kCVPixelBufferLock_ReadOnly);
-
-        auto owner = std::make_shared<OwnedPlanes>();
-        VideoFrame out;
-        out.pts = item.pts;
-        out.timeBase = streamTimeBase_;
-        out.width = static_cast<int>(CVPixelBufferGetWidth(item.pixelBuffer));
-        out.height = static_cast<int>(CVPixelBufferGetHeight(item.pixelBuffer));
-
-        if (planeCount >= 2) {
-            // NV12 (Semi-planar YUV 4:2:0)
-            out.format = PixelFormat::NV12;
-            owner->planes.resize(2);
-
-            const uint8_t* yBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(item.pixelBuffer, 0));
-            const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(item.pixelBuffer, 0);
-            const size_t yHeight = CVPixelBufferGetHeightOfPlane(item.pixelBuffer, 0);
-            owner->planes[0].assign(yBase, yBase + yStride * yHeight);
-
-            const uint8_t* uvBase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(item.pixelBuffer, 1));
-            const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(item.pixelBuffer, 1);
-            const size_t uvHeight = CVPixelBufferGetHeightOfPlane(item.pixelBuffer, 1);
-            owner->planes[1].assign(uvBase, uvBase + uvStride * uvHeight);
-
-            out.data = {owner->planes[0].data(), owner->planes[1].data()};
-            out.linesize = {static_cast<int>(yStride), static_cast<int>(uvStride)};
-        } else {
-            // BGRA (インターリーブ)
-            out.format = PixelFormat::BGRA;
-            owner->planes.resize(1);
-
-            const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(item.pixelBuffer));
-            const size_t stride = CVPixelBufferGetBytesPerRow(item.pixelBuffer);
-            const size_t height = CVPixelBufferGetHeight(item.pixelBuffer);
-            owner->planes[0].assign(base, base + stride * height);
-
-            out.data = {owner->planes[0].data()};
-            out.linesize = {static_cast<int>(stride)};
-        }
-
-        CVPixelBufferUnlockBaseAddress(item.pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        VideoFrame out = pixelBufferToVideoFrame(item.pixelBuffer, item.pts);
         CFRelease(item.pixelBuffer);
-
-        out.hwFrameRef = owner;
         return out;
     }
 
@@ -1012,6 +1032,23 @@ public:
     }
 
     AudioFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
+        // PCM デコードモード: Demuxer が AVFoundation でデコードした S16 インターリーブ PCM を渡してくる
+        if (packet.audioNumSamples > 0 && !packet.data.empty()) {
+            const int numCh = packet.audioChannels > 0 ? packet.audioChannels : channels_;
+            const int sr    = packet.audioSampleRate > 0 ? packet.audioSampleRate : sampleRate_;
+
+            AudioFrame frame;
+            frame.pts        = packet.pts;
+            frame.timeBase   = packet.timeBase;
+            frame.sampleRate = sr;
+            frame.channels   = numCh;
+            frame.numSamples = packet.audioNumSamples;
+            frame.format     = SampleFormat::S16;  // S16 インターリーブ（バッファ1本に全チャンネル）
+            frame.data.resize(1);
+            frame.data[0] = packet.data;  // インターリーブデータをそのまま格納
+            return frame;
+        }
+
         if (!converter_ || packet.data.empty()) {
             lastError_ = PbveError::DecodeFailed;
             return {};
@@ -1134,13 +1171,6 @@ private:
 // AudioConverter を使って PCM サンプルを AAC パケットに変換する
 // ============================================================
 
-/// AudioConverter の InputDataProc コールバック用コンテキスト
-struct AudioEncoderInputContext {
-    const uint8_t* data = nullptr;   ///< 現在エンコード中の PCM サンプルデータ
-    UInt32 dataSize = 0;             ///< データサイズ [bytes]
-    UInt32 bytesPerFrame = 0;        ///< 1 フレームのバイト数
-    bool consumed = false;           ///< データを消費済みか
-};
 
 class MacAudioEncoderProvider final : public INativeAudioEncoder {
 public:
@@ -1156,48 +1186,39 @@ public:
         sampleRate_ = settings.sampleRate > 0 ? settings.sampleRate : 44100;
         channels_ = settings.channels > 0 ? settings.channels : 2;
         bitrate_ = settings.bitrate > 0 ? settings.bitrate : 128000;
+        bytesPerFrame_ = static_cast<UInt32>(channels_ * 2);  // S16 インターリーブ
 
-        // 入力フォーマット: PCM S16 インターリーブ
-        AudioStreamBasicDescription inputFormat{};
-        inputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
-        inputFormat.mFormatID = kAudioFormatLinearPCM;
-        inputFormat.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-        inputFormat.mBitsPerChannel = 16;
-        inputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
-        inputFormat.mFramesPerPacket = 1;
-        inputFormat.mBytesPerFrame = static_cast<UInt32>(channels_ * 2);
-        inputFormat.mBytesPerPacket = inputFormat.mBytesPerFrame;
+        // S16 インターリーブ PCM フォーマット記述子を作成する
+        // AVAssetWriterInput (outputSettings=AAC) に渡す PCM CMSampleBuffer 用
+        AudioStreamBasicDescription pcmFmt{};
+        pcmFmt.mSampleRate       = static_cast<Float64>(sampleRate_);
+        pcmFmt.mFormatID         = kAudioFormatLinearPCM;
+        pcmFmt.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        pcmFmt.mBitsPerChannel   = 16;
+        pcmFmt.mChannelsPerFrame = static_cast<UInt32>(channels_);
+        pcmFmt.mFramesPerPacket  = 1;
+        pcmFmt.mBytesPerFrame    = bytesPerFrame_;
+        pcmFmt.mBytesPerPacket   = bytesPerFrame_;
 
-        bytesPerFrame_ = inputFormat.mBytesPerFrame;
+        OSStatus status = CMAudioFormatDescriptionCreate(
+            kCFAllocatorDefault, &pcmFmt,
+            0, nullptr,
+            0, nullptr,
+            nullptr, &fmtDesc_);
 
-        // 出力フォーマット: AAC (MPEG-4)
-        AudioStreamBasicDescription outputFormat{};
-        outputFormat.mSampleRate = static_cast<Float64>(sampleRate_);
-        outputFormat.mFormatID = kAudioFormatMPEG4AAC;
-        outputFormat.mChannelsPerFrame = static_cast<UInt32>(channels_);
-
-        OSStatus status = AudioConverterNew(&inputFormat, &outputFormat, &converter_);
-        if (status != noErr) {
+        if (status != noErr || !fmtDesc_) {
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
 
-        // ビットレートを設定する
-        UInt32 bitrateValue = static_cast<UInt32>(bitrate_);
-        AudioConverterSetProperty(
-            converter_,
-            kAudioConverterEncodeBitRate,
-            sizeof(bitrateValue),
-            &bitrateValue);
-
         // タイムベース: 1/sampleRate で PTS をサンプル数単位で管理する
         timeBase_ = {1, sampleRate_};
-        encoderName_ = "audiotoolbox_aac_encode";
+        encoderName_ = "avfoundation_pcm_passthrough";
         return true;
     }
 
     EncodedPacket encode(const AudioFrame& frame) override {
-        if (!converter_ || !frame.isValid()) {
+        if (!fmtDesc_ || !frame.isValid()) {
             lastError_ = PbveError::EncodeFailed;
             return {};
         }
@@ -1224,7 +1245,7 @@ public:
     }
 
     EncodedPacket drain() override {
-        if (!converter_ || pcmBuffer_.empty()) {
+        if (!fmtDesc_ || pcmBuffer_.empty()) {
             return {};
         }
 
@@ -1248,43 +1269,37 @@ public:
     PbveError getLastError() const override { return lastError_; }
 
     void close() override {
-        if (converter_) {
-            AudioConverterDispose(converter_);
-            converter_ = nullptr;
+        if (fmtDesc_) {
+            CFRelease(fmtDesc_);
+            fmtDesc_ = nullptr;
         }
         pcmBuffer_.clear();
     }
 
 private:
-    /// 内部 PCM バッファから 1 チャンク (1024 samples) をエンコードする
+    /// 内部 PCM バッファから 1 チャンク (framesPerPacket samples) の S16 PCM CMSampleBuffer を作成する
+    /// AVAssetWriterInput (outputSettings=AAC) が受け取ってAACにエンコードする
     EncodedPacket encodeChunk(UInt32 framesPerPacket, UInt32 requiredBytes) {
-        AudioEncoderInputContext ctx{};
-        ctx.data = pcmBuffer_.data();
-        ctx.dataSize = requiredBytes;
-        ctx.bytesPerFrame = bytesPerFrame_;
-        ctx.consumed = false;
+        if (!fmtDesc_ || pcmBuffer_.size() < requiredBytes) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
 
-        // AAC 出力バッファ（最大 4096 bytes で十分）
-        const UInt32 outputBufferSize = 4096;
-        std::vector<uint8_t> outputBuffer(outputBufferSize);
+        // PCM データを CMBlockBuffer に入れる
+        void* pcmCopy = malloc(requiredBytes);
+        if (!pcmCopy) {
+            lastError_ = PbveError::EncodeFailed;
+            return {};
+        }
+        memcpy(pcmCopy, pcmBuffer_.data(), requiredBytes);
 
-        AudioBufferList outputAbl{};
-        outputAbl.mNumberBuffers = 1;
-        outputAbl.mBuffers[0].mNumberChannels = static_cast<UInt32>(channels_);
-        outputAbl.mBuffers[0].mDataByteSize = outputBufferSize;
-        outputAbl.mBuffers[0].mData = outputBuffer.data();
+        CMBlockBufferRef blockBuf = nullptr;
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault, pcmCopy, requiredBytes,
+            kCFAllocatorMalloc, nullptr, 0, requiredBytes, 0, &blockBuf);
 
-        UInt32 ioOutputDataPacketSize = 1;
-
-        OSStatus status = AudioConverterFillComplexBuffer(
-            converter_,
-            audioEncoderInputDataProc,
-            &ctx,
-            &ioOutputDataPacketSize,
-            &outputAbl,
-            nullptr);
-
-        if (status != noErr || ioOutputDataPacketSize == 0) {
+        if (status != noErr || !blockBuf) {
+            free(pcmCopy);
             lastError_ = PbveError::EncodeFailed;
             return {};
         }
@@ -1292,62 +1307,52 @@ private:
         // 消費した PCM をバッファから除去する
         pcmBuffer_.erase(pcmBuffer_.begin(), pcmBuffer_.begin() + requiredBytes);
 
+        CMSampleTimingInfo timing{
+            CMTimeMake(static_cast<int64_t>(framesPerPacket), sampleRate_),  // duration
+            CMTimeMake(currentPts_, sampleRate_),                            // presentationTimeStamp
+            kCMTimeInvalid                                                   // decodeTimeStamp
+        };
+
+        // S16 インターリーブ PCM の CMSampleBuffer を作成する
+        CMSampleBufferRef sampleBuf = nullptr;
+        status = CMSampleBufferCreate(
+            kCFAllocatorDefault, blockBuf, TRUE,
+            nullptr, nullptr, fmtDesc_,
+            static_cast<CMItemCount>(framesPerPacket),  // numSamples
+            1, &timing,                                  // タイミング情報
+            0, nullptr,                                  // PCM はサイズ指定不要
+            &sampleBuf);
+        CFRelease(blockBuf);
+
+        if (status != noErr || !sampleBuf) {
+            lastError_ = PbveError::EncodeFailed;
+            currentPts_ += static_cast<int64_t>(framesPerPacket);
+            return {};
+        }
+
         // EncodedPacket を構築する
         EncodedPacket pkt;
-        pkt.kind = EncodedMediaKind::Audio;
-        pkt.audioCodec = AudioCodec::AAC;
-        pkt.sampleRate = sampleRate_;
-        pkt.channels = channels_;
-        pkt.bitrate = bitrate_;
-        pkt.timeBase = timeBase_;
-        pkt.pts = currentPts_;
-        pkt.dts = pkt.pts;
-        pkt.duration = static_cast<int64_t>(framesPerPacket);
-        pkt.isKeyFrame = true;  // 音声は全フレームがキーフレーム
+        pkt.streamIndex = 1;  // 音声ストリーム (isValid() を満たすため >= 0 が必要)
+        pkt.kind        = EncodedMediaKind::Audio;
+        pkt.audioCodec  = AudioCodec::AAC;   // Muxer の outputSettings が AAC エンコードを担当
+        pkt.sampleRate  = sampleRate_;
+        pkt.channels    = channels_;
+        pkt.bitrate     = bitrate_;
+        pkt.timeBase    = timeBase_;
+        pkt.pts         = currentPts_;
+        pkt.dts         = currentPts_;
+        pkt.duration    = static_cast<int64_t>(framesPerPacket);
+        pkt.isKeyFrame  = true;
 
-        const size_t aacSize = outputAbl.mBuffers[0].mDataByteSize;
-        pkt.data.assign(outputBuffer.data(), outputBuffer.data() + aacSize);
+        pkt.nativeSampleRef = std::shared_ptr<void>(
+            sampleBuf, [](void* p) { CFRelease(static_cast<CMSampleBufferRef>(p)); });
 
         // PTS を次フレーム分進める
         currentPts_ += static_cast<int64_t>(framesPerPacket);
-
         return pkt;
     }
 
-    /// AudioConverter の入力データプロシージャ
-    /// AudioConverter が PCM データを要求するたびに呼ばれる
-    static OSStatus audioEncoderInputDataProc(
-        AudioConverterRef,
-        UInt32* ioNumberDataPackets,
-        AudioBufferList* ioData,
-        AudioStreamPacketDescription** outDataPacketDescription,
-        void* inUserData)
-    {
-        auto* ctx = static_cast<AudioEncoderInputContext*>(inUserData);
-        if (!ctx || ctx->consumed || ctx->dataSize == 0) {
-            *ioNumberDataPackets = 0;
-            ioData->mBuffers[0].mDataByteSize = 0;
-            ioData->mBuffers[0].mData = nullptr;
-            return static_cast<OSStatus>(kAudioCodecProduceOutputPacketNeedsMoreInputData);
-        }
-
-        // 要求パケット数を計算して渡す
-        const UInt32 maxPackets = ctx->dataSize / ctx->bytesPerFrame;
-        const UInt32 packetsToProvide = (*ioNumberDataPackets > maxPackets) ? maxPackets : *ioNumberDataPackets;
-
-        *ioNumberDataPackets = packetsToProvide;
-        ioData->mBuffers[0].mDataByteSize = packetsToProvide * ctx->bytesPerFrame;
-        ioData->mBuffers[0].mData = const_cast<uint8_t*>(ctx->data);
-
-        if (outDataPacketDescription) {
-            *outDataPacketDescription = nullptr;  // PCM は固定サイズなので nullptr で良い
-        }
-
-        ctx->consumed = true;
-        return noErr;
-    }
-
-    AudioConverterRef converter_ = nullptr;
+    CMAudioFormatDescriptionRef fmtDesc_ = nullptr;  ///< S16 PCM フォーマット記述子（CMSampleBuffer 作成用）
     PbveError lastError_ = PbveError::None;
     std::string encoderName_;
     TimeBase timeBase_;
