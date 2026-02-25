@@ -141,9 +141,10 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
                 switch (impl.pendingAudioCodec) {
                     case AudioCodec::ALAC:
                         audioSettings = @{
-                            AVFormatIDKey:         @(kAudioFormatAppleLossless),
-                            AVSampleRateKey:       @(impl.pendingAudioSampleRate),
-                            AVNumberOfChannelsKey: @(impl.pendingAudioChannels),
+                            AVFormatIDKey:            @(kAudioFormatAppleLossless),
+                            AVSampleRateKey:          @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey:    @(impl.pendingAudioChannels),
+                            AVEncoderBitDepthHintKey: @16,  // ALAC必須キー
                         };
                         break;
                     case AudioCodec::PCM_S16LE:
