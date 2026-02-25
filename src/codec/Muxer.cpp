@@ -349,6 +349,11 @@ void Muxer::close() {
 
 void Muxer::markVideoAsFinished() { /* Windows: no-op (AVFoundation不使用) */ }
 
+void Muxer::preallocateAudioTrack(int /*sampleRate*/, int /*channels*/,
+                                   AudioCodec /*codec*/, int /*bitrate*/) {
+    /* Windows: no-op (AVFoundation不使用) */
+}
+
 void* Muxer::getFormatContext() const { return nullptr; }
 PbveError Muxer::getLastError() const { return m_impl->lastError; }
 
