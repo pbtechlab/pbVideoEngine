@@ -349,12 +349,8 @@ double pbVideoEngine::getFrameCacheHitRate() const {
 }
 
 void pbVideoEngine::setBackendPolicy(BackendPolicy policy) {
-    // FfmpegOnly は [[deprecated]] 属性付きのため比較時に警告が出るが、
-    // ここではその警告を意図的に抑制する（検出してエラーを返すための実装）
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (policy == BackendPolicy::FfmpegOnly) {
-#pragma clang diagnostic pop
+    // FfmpegOnly (値=2) は deprecated のため整数値キャストで比較し警告を回避する
+    if (static_cast<int>(policy) == 2) { // 2 = BackendPolicy::FfmpegOnly (deprecated)
         // FfmpegOnly は現バージョンでサポートされていない。
         // setError を呼ぶが、バックエンドは変更しない（Auto のまま維持）。
         m_impl->setError(PbveError::NotSupported,

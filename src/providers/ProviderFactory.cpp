@@ -73,15 +73,8 @@ BackendPolicy getProviderBackendPolicy() {
 }
 
 bool shouldTryPlatformProvider() {
-    // FfmpegOnly は deprecated だが、内部判定では参照が必要なため警告を抑制する
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#endif
-    return getProviderBackendPolicy() != BackendPolicy::FfmpegOnly;
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
+    // FfmpegOnly (値=2) は deprecated のため整数値キャストで比較し警告を回避する
+    return static_cast<int>(getProviderBackendPolicy()) != 2; // 2 = BackendPolicy::FfmpegOnly (deprecated)
 }
 
 } // namespace pbve
