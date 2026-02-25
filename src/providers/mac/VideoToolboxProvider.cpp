@@ -628,8 +628,11 @@ public:
         const int width = settings.width > 0 ? settings.width : 16;
         const int height = settings.height > 0 ? settings.height : 16;
 
-        // HW 優先かどうかを settings から判断する
-        const bool preferHW = (settings.preferredHwAccel != HwAccelType::None);
+        // デコーダと同様にデフォルトで HW を優先する
+        // preferredHwAccel == None は「指定なし」として扱いHWを試みる
+        // 明示的に SW 強制するには allowHwFallback=false かつ preferredHwAccel==None のみ
+        const bool preferHW = (settings.preferredHwAccel != HwAccelType::None)
+                              || settings.allowHwFallback;  // None+fallback許可=HW優先（デフォルト）
         const bool allowSwFallback = settings.allowHwFallback;
 
         OSStatus status = noErr;
