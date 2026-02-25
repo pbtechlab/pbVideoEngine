@@ -181,6 +181,7 @@ struct pbVideoEngine::Impl {
     bool isOpen = false;
     PbveError lastError = PbveError::None;
     std::string lastErrorMsg;
+    std::string lastVideoEncoderName;  ///< 最後に使用したビデオエンコーダ名（HW/SW判別用）
 
     // 設定
     LogCallback logCallback;
@@ -515,6 +516,10 @@ HwAccelType pbVideoEngine::getActiveHwAccel() const {
         return m_impl->videoDecoder->getActiveHwAccel();
     }
     return HwAccelType::None;
+}
+
+std::string pbVideoEngine::getLastVideoEncoderName() const {
+    return m_impl->lastVideoEncoderName;
 }
 
 // ============================================================
@@ -1046,6 +1051,7 @@ bool pbVideoEngine::exportRange(
             m_impl->setError(PbveError::EncodeFailed, "Video encoder init failed");
             return false;
         }
+        m_impl->lastVideoEncoderName = vEncoder->getEncoderName();
         m_impl->log(LogLevel::Info, "Video encoder: " + vEncoder->getEncoderName());
     }
 
@@ -1096,6 +1102,51 @@ bool pbVideoEngine::exportRange(
     // 総 Duration 計算（進捗用）
     const double totalSec = ptsToSeconds(endPts - startPts, videoTb);
 
+    // --- 外部音声インターリーブ書き込み用の状態 ---
+    // AVFoundation では音声とビデオを交互（インターリーブ）で書き込む必要がある。
+    // 「ビデオを全部書いてから音声を書く」順序では videoInput のバッファが詰まる。
+    const int    extNumCh     = (useExternalAudio && aEncoder) ? profile.externalAudioChannels : 0;
+    const int    extSR        = (useExternalAudio && aEncoder && profile.externalAudioSampleRate > 0)
+                                ? profile.externalAudioSampleRate : 48000;
+    const int    extTotalSamps = (useExternalAudio && aEncoder && !profile.externalAudioData.empty())
+                                ? static_cast<int>(profile.externalAudioData[0].size()) : 0;
+    const double extStartSec  = ptsToSeconds(startPts, videoTb);
+    int64_t      extAudioPts  = static_cast<int64_t>(extStartSec * extSR);
+    int          extAudioWritePos = 0;
+    const int    extChunkSize = 1024;
+    const TimeBase extAudioTb = {1, extSR};
+
+    // インターリーブ書き込みヘルパー：currentSec までの音声チャンクをまとめて書き込む
+    auto writeExtAudioUpTo = [&](double currentSec) {
+        if (!useExternalAudio || !aEncoder || extTotalSamps == 0) return;
+        const int targetPos = static_cast<int>((currentSec - extStartSec) * extSR);
+        while (extAudioWritePos < targetPos && extAudioWritePos < extTotalSamps) {
+            const int actual = std::min(extChunkSize, extTotalSamps - extAudioWritePos);
+            std::vector<uint8_t> f32Buf(static_cast<size_t>(actual * extNumCh) * sizeof(float));
+            auto* dst = reinterpret_cast<float*>(f32Buf.data());
+            for (int i = 0; i < actual; ++i) {
+                for (int ch = 0; ch < extNumCh; ++ch) {
+                    float v = (ch < static_cast<int>(profile.externalAudioData.size()))
+                              ? profile.externalAudioData[ch][extAudioWritePos + i] : 0.0f;
+                    dst[i * extNumCh + ch] = std::max(-1.0f, std::min(1.0f, v));
+                }
+            }
+            AudioFrame af;
+            af.pts        = extAudioPts;
+            af.timeBase   = extAudioTb;
+            af.sampleRate = extSR;
+            af.channels   = extNumCh;
+            af.numSamples = actual;
+            af.format     = SampleFormat::FLT;
+            af.data.resize(1);
+            af.data[0] = std::move(f32Buf);
+            auto enc = aEncoder->encode(af);
+            if (enc.isValid()) muxer->writePacket(enc);
+            extAudioPts       += actual;
+            extAudioWritePos  += actual;
+        }
+    };
+
     // --- デコード→エンコードループ ---
     bool videoDone = !info.hasVideo() || !vEncoder;
     // 外部音声バッファ使用時は元ビデオの音声ストリームをスキップする
@@ -1134,6 +1185,7 @@ bool pbVideoEngine::exportRange(
             && m_impl->videoDecoder) {
             auto frame = m_impl->videoDecoder->sendPacketAndReceiveFrame(pkt);
             if (frame.isValid() && frame.pts <= endPts) {
+                // まずビデオを書き込む（videoInput登録・startWriting発動）
                 auto encoded = vEncoder->encode(frame);
                 if (encoded.isValid()) {
                     if (!muxer->writePacket(encoded)) {
@@ -1142,6 +1194,8 @@ bool pbVideoEngine::exportRange(
                             + std::to_string(encoded.pts));
                     }
                 }
+                // ビデオ書き込み後に対応する音声を書き込む（startWriting済みなのでOK）
+                writeExtAudioUpTo(frame.presentationTimeSec());
                 // 進捗更新
                 const double processedSec =
                     frame.presentationTimeSec() - ptsToSeconds(startPts, videoTb);
@@ -1151,7 +1205,7 @@ bool pbVideoEngine::exportRange(
             }
         }
 
-        // 音声処理
+        // 音声処理（元ビデオの音声を使う場合。useExternalAudioのときはスキップ）
         if (pkt.streamIndex == audioIdx && !audioDone && aEncoder
             && m_impl->audioDecoder) {
             auto frame = m_impl->audioDecoder->sendPacketAndReceiveFrame(pkt);
@@ -1186,49 +1240,23 @@ bool pbVideoEngine::exportRange(
         }
     }
 
-    // --- 外部音声バッファのエンコード（シーケンスのオーディオをビデオにミックス）---
-    if (useExternalAudio && aEncoder) {
-        const int numCh      = profile.externalAudioChannels;
-        const int sr         = profile.externalAudioSampleRate > 0 ? profile.externalAudioSampleRate : 44100;
-        const int totalSamps = static_cast<int>(profile.externalAudioData[0].size());
-        const int chunkSize  = 1024;
-        TimeBase  extTb      = {1, sr};
-        // 音声 PTS をビデオの開始時刻（startPts の秒換算）に合わせてオフセットする
-        // こうすることで AVAssetWriter 内でビデオと音声の時刻が一致する
-        const double startSec = ptsToSeconds(startPts, videoTb);
-        int64_t extPts = static_cast<int64_t>(startSec * sr);
-
-        for (int offset = 0; offset < totalSamps; offset += chunkSize) {
-            const int actual = std::min(chunkSize, totalSamps - offset);
-
-            // Float32 平面 PCM → Float32 インターリーブ変換
-            // AVAssetWriterInput 側でターゲットフォーマット（AAC/ALAC/PCM）に変換される
-            std::vector<uint8_t> f32Buf(static_cast<size_t>(actual * numCh) * sizeof(float));
-            auto* dst = reinterpret_cast<float*>(f32Buf.data());
-            for (int i = 0; i < actual; ++i) {
-                for (int ch = 0; ch < numCh; ++ch) {
-                    float v = (ch < static_cast<int>(profile.externalAudioData.size()))
-                              ? profile.externalAudioData[ch][offset + i] : 0.0f;
-                    dst[i * numCh + ch] = std::max(-1.0f, std::min(1.0f, v));
-                }
-            }
-
-            AudioFrame frame;
-            frame.pts        = extPts;
-            frame.timeBase   = extTb;
-            frame.sampleRate = sr;
-            frame.channels   = numCh;
-            frame.numSamples = actual;
-            frame.format     = SampleFormat::FLT;
-            frame.data.resize(1);
-            frame.data[0] = std::move(f32Buf);
-
-            auto encoded = aEncoder->encode(frame);
-            if (encoded.isValid()) {
-                muxer->writePacket(encoded);
-            }
-            extPts += actual;
+    // --- ビデオドレイン + markVideoAsFinished ---
+    // ビデオのドレインを完了させてからmarkAsFinishedする（残り音声書き込み前）
+    if (vEncoder) {
+        while (true) {
+            auto ep = vEncoder->drain();
+            if (!ep.isValid()) break;
+            muxer->writePacket(ep);
         }
+        vEncoder.reset();
+    }
+    if (useExternalAudio) {
+        muxer->markVideoAsFinished();  // AVFoundationにビデオ完了を通知してから残り音声を書き込む
+    }
+
+    // --- 残り外部音声の書き込み（ビデオ終端以降の音声、またはインターリーブで未書き込みの分）---
+    if (useExternalAudio && aEncoder && extTotalSamps > 0 && extAudioWritePos < extTotalSamps) {
+        writeExtAudioUpTo(extStartSec + static_cast<double>(extTotalSamps) / extSR);
     }
 
     // --- ドレイン ---

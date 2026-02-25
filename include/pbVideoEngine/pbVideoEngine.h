@@ -183,6 +183,12 @@ public:
      */
     HwAccelType getActiveHwAccel() const;
 
+    /**
+     * @brief 最後のエクスポートで使用したビデオエンコーダ名を取得する
+     * @return "videotoolbox_hw" / "videotoolbox_sw" 等（エクスポート前は空文字）
+     */
+    std::string getLastVideoEncoderName() const;
+
     // ============================================================
     // 動画デコード
     // ============================================================

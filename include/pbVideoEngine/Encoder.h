@@ -198,6 +198,13 @@ public:
      */
     void preallocateAudioTrack(int sampleRate, int channels, AudioCodec codec = AudioCodec::AAC, int bitrate = 128000);
 
+    /**
+     * @brief ビデオ入力の書き込み完了をマークする（外部音声書き込み前に呼ぶ）
+     * macOS AVFoundation: ビデオInputをmarkAsFinishedしないと音声のreadyForMoreMediaDataが
+     * falseのままブロックされるため、外部音声ループの前に必ず呼ぶこと
+     */
+    void markVideoAsFinished();
+
     void* getFormatContext() const;
     void close();
     PbveError getLastError() const;

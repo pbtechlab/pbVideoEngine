@@ -273,8 +273,8 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
         impl.nativeMode = true;
         AVAssetWriterInput* input = *inputSlot;
 
-        // readyForMoreMediaData が false の場合は最大 100ms 待機する
-        for (int i = 0; i < 100 && !input.readyForMoreMediaData; ++i) {
+        // readyForMoreMediaData が false の場合は最大 500ms 待機する（HWエンコーダのバックプレッシャー対応）
+        for (int i = 0; i < 500 && !input.readyForMoreMediaData; ++i) {
             usleep(1000); // 1ms スリープ
         }
         if (!input.readyForMoreMediaData) {
@@ -330,6 +330,15 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
         return false;
     }
     return true;
+}
+
+void Muxer::markVideoAsFinished() {
+    auto& impl = *m_impl;
+    if (impl.videoInput) {
+        [impl.videoInput markAsFinished];
+        impl.videoInput = nil;  // 二重markAsFinished防止（finalize()でも呼ばれるため）
+        NSLog(@"[Muxer] markVideoAsFinished: ビデオInput完了");
+    }
 }
 
 bool Muxer::finalize() {

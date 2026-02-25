@@ -347,6 +347,8 @@ void Muxer::close() {
     impl.headerWritten = false;
 }
 
+void Muxer::markVideoAsFinished() { /* Windows: no-op (AVFoundation不使用) */ }
+
 void* Muxer::getFormatContext() const { return nullptr; }
 PbveError Muxer::getLastError() const { return m_impl->lastError; }
 
