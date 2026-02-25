@@ -196,7 +196,7 @@ public:
      * writePacket より前（writeHeader の後）に呼ぶこと
      * macOS: AVAssetWriter の startWriting 前に audioInput を追加するために使用
      */
-    void preallocateAudioTrack(int sampleRate, int channels, int bitrate = 128000);
+    void preallocateAudioTrack(int sampleRate, int channels, AudioCodec codec = AudioCodec::AAC, int bitrate = 128000);
 
     void* getFormatContext() const;
     void close();

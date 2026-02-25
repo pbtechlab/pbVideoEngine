@@ -1081,7 +1081,7 @@ bool pbVideoEngine::exportRange(
                         ? profile.externalAudioSampleRate : profile.audio.sampleRate;
         const int ch  = profile.externalAudioChannels;
         const int bps = profile.audio.bitrate > 0 ? profile.audio.bitrate : 128000;
-        muxer->preallocateAudioTrack(sr, ch, bps);
+        muxer->preallocateAudioTrack(sr, ch, profile.audio.codec, bps);
     }
 
     // --- シーク ---
@@ -1201,15 +1201,15 @@ bool pbVideoEngine::exportRange(
         for (int offset = 0; offset < totalSamps; offset += chunkSize) {
             const int actual = std::min(chunkSize, totalSamps - offset);
 
-            // Float32 平面 PCM → S16 インターリーブ変換
-            std::vector<uint8_t> s16Buf(static_cast<size_t>(actual * numCh) * sizeof(int16_t));
-            auto* dst = reinterpret_cast<int16_t*>(s16Buf.data());
+            // Float32 平面 PCM → Float32 インターリーブ変換
+            // AVAssetWriterInput 側でターゲットフォーマット（AAC/ALAC/PCM）に変換される
+            std::vector<uint8_t> f32Buf(static_cast<size_t>(actual * numCh) * sizeof(float));
+            auto* dst = reinterpret_cast<float*>(f32Buf.data());
             for (int i = 0; i < actual; ++i) {
                 for (int ch = 0; ch < numCh; ++ch) {
                     float v = (ch < static_cast<int>(profile.externalAudioData.size()))
                               ? profile.externalAudioData[ch][offset + i] : 0.0f;
-                    v = std::max(-1.0f, std::min(1.0f, v));
-                    dst[i * numCh + ch] = static_cast<int16_t>(v * 32767.0f);
+                    dst[i * numCh + ch] = std::max(-1.0f, std::min(1.0f, v));
                 }
             }
 
@@ -1219,9 +1219,9 @@ bool pbVideoEngine::exportRange(
             frame.sampleRate = sr;
             frame.channels   = numCh;
             frame.numSamples = actual;
-            frame.format     = SampleFormat::S16;
+            frame.format     = SampleFormat::FLT;
             frame.data.resize(1);
-            frame.data[0] = std::move(s16Buf);
+            frame.data[0] = std::move(f32Buf);
 
             auto encoded = aEncoder->encode(frame);
             if (encoded.isValid()) {

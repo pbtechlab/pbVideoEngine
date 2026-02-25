@@ -59,6 +59,7 @@ struct Muxer::Impl {
     int  pendingAudioSampleRate = 44100;
     int  pendingAudioChannels   = 2;
     int  pendingAudioBitrate    = 128000;
+    AudioCodec pendingAudioCodec = AudioCodec::AAC;
 
     // 最初の writePacket 時にどのトラックが必要かを判断するために使う
     // -1 = まだ不明、0 = video-only, 1 = audio-only, 2 = A/V 両方
@@ -83,12 +84,13 @@ bool Muxer::writeHeader() {
     return true;
 }
 
-void Muxer::preallocateAudioTrack(int sampleRate, int channels, int bitrate) {
+void Muxer::preallocateAudioTrack(int sampleRate, int channels, AudioCodec codec, int bitrate) {
     auto& impl = *m_impl;
     impl.pendingAudioTrack       = YES;
     impl.pendingAudioSampleRate  = sampleRate  > 0 ? sampleRate  : 44100;
     impl.pendingAudioChannels    = channels    > 0 ? channels    : 2;
     impl.pendingAudioBitrate     = bitrate     > 0 ? bitrate     : 128000;
+    impl.pendingAudioCodec       = codec;
 }
 
 bool Muxer::writePacket(const EncodedPacket& packet) {
@@ -133,12 +135,59 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             // 事前登録が要求されている場合、startWriting 前に音声 input を追加する
             // （startWriting 後は canAddInput が false を返すため必ずここで行う）
             if (impl.pendingAudioTrack && !impl.audioInput) {
-                NSDictionary* audioSettings = @{
-                    AVFormatIDKey:           @(kAudioFormatMPEG4AAC),
-                    AVSampleRateKey:         @(impl.pendingAudioSampleRate),
-                    AVNumberOfChannelsKey:   @(impl.pendingAudioChannels),
-                    AVEncoderBitRateKey:     @(impl.pendingAudioBitrate),
-                };
+                // コーデックに応じた outputSettings を構築する
+                // 入力は常に Float32 インターリーブ PCM（MacAudioEncoderProvider がこの形式で渡す）
+                NSDictionary* audioSettings = nil;
+                switch (impl.pendingAudioCodec) {
+                    case AudioCodec::ALAC:
+                        audioSettings = @{
+                            AVFormatIDKey:         @(kAudioFormatAppleLossless),
+                            AVSampleRateKey:       @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey: @(impl.pendingAudioChannels),
+                        };
+                        break;
+                    case AudioCodec::PCM_S16LE:
+                        audioSettings = @{
+                            AVFormatIDKey:              @(kAudioFormatLinearPCM),
+                            AVSampleRateKey:            @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey:      @(impl.pendingAudioChannels),
+                            AVLinearPCMBitDepthKey:     @16,
+                            AVLinearPCMIsFloatKey:      @NO,
+                            AVLinearPCMIsBigEndianKey:  @NO,
+                            AVLinearPCMIsNonInterleaved: @NO,
+                        };
+                        break;
+                    case AudioCodec::PCM_S24LE:
+                        audioSettings = @{
+                            AVFormatIDKey:              @(kAudioFormatLinearPCM),
+                            AVSampleRateKey:            @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey:      @(impl.pendingAudioChannels),
+                            AVLinearPCMBitDepthKey:     @24,
+                            AVLinearPCMIsFloatKey:      @NO,
+                            AVLinearPCMIsBigEndianKey:  @NO,
+                            AVLinearPCMIsNonInterleaved: @NO,
+                        };
+                        break;
+                    case AudioCodec::PCM_F32LE:
+                        audioSettings = @{
+                            AVFormatIDKey:              @(kAudioFormatLinearPCM),
+                            AVSampleRateKey:            @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey:      @(impl.pendingAudioChannels),
+                            AVLinearPCMBitDepthKey:     @32,
+                            AVLinearPCMIsFloatKey:      @YES,
+                            AVLinearPCMIsBigEndianKey:  @NO,
+                            AVLinearPCMIsNonInterleaved: @NO,
+                        };
+                        break;
+                    default:  // AAC
+                        audioSettings = @{
+                            AVFormatIDKey:           @(kAudioFormatMPEG4AAC),
+                            AVSampleRateKey:         @(impl.pendingAudioSampleRate),
+                            AVNumberOfChannelsKey:   @(impl.pendingAudioChannels),
+                            AVEncoderBitRateKey:     @(impl.pendingAudioBitrate),
+                        };
+                        break;
+                }
                 AVAssetWriterInput* aInput =
                     [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
                                                       outputSettings:audioSettings];
@@ -147,8 +196,9 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
                     [impl.writer addInput:aInput];
                     impl.audioInput = [aInput retain];
                     impl.audioInputAdded = YES;
-                    NSLog(@"[Muxer] 音声 input を事前登録: SR=%d ch=%d bps=%d",
-                          impl.pendingAudioSampleRate, impl.pendingAudioChannels, impl.pendingAudioBitrate);
+                    NSLog(@"[Muxer] 音声 input を事前登録: SR=%d ch=%d codec=%d bps=%d",
+                          impl.pendingAudioSampleRate, impl.pendingAudioChannels,
+                          (int)impl.pendingAudioCodec, impl.pendingAudioBitrate);
                 } else {
                     NSLog(@"[Muxer] 音声 input の事前登録に失敗");
                 }
@@ -352,8 +402,9 @@ void Muxer::close() {
     impl.pendingSessionStartTime = kCMTimeInvalid;
     impl.videoInputAdded = NO;
     impl.audioInputAdded = NO;
-    impl.pendingAudioTrack = NO;
-    impl.expectedTrackMask = -1;
+    impl.pendingAudioTrack  = NO;
+    impl.pendingAudioCodec  = AudioCodec::AAC;
+    impl.expectedTrackMask  = -1;
 }
 
 } // namespace pbve

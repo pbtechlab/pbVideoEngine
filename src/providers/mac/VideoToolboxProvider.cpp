@@ -1177,24 +1177,34 @@ public:
     ~MacAudioEncoderProvider() override { close(); }
 
     bool init(const AudioEncodeSettings& settings) override {
-        // AAC エンコードのみサポート
-        if (settings.codec != AudioCodec::AAC) {
-            lastError_ = PbveError::CodecNotFound;
-            return false;
+        // AAC / ALAC / PCM をサポート（全フォーマット共通で Float32 インターリーブ CMSampleBuffer を返す）
+        switch (settings.codec) {
+            case AudioCodec::AAC:
+            case AudioCodec::ALAC:
+            case AudioCodec::PCM_S16LE:
+            case AudioCodec::PCM_S24LE:
+            case AudioCodec::PCM_F32LE:
+                break;
+            default:
+                lastError_ = PbveError::CodecNotFound;
+                return false;
         }
 
+        codec_      = settings.codec;
         sampleRate_ = settings.sampleRate > 0 ? settings.sampleRate : 44100;
-        channels_ = settings.channels > 0 ? settings.channels : 2;
-        bitrate_ = settings.bitrate > 0 ? settings.bitrate : 128000;
-        bytesPerFrame_ = static_cast<UInt32>(channels_ * 2);  // S16 インターリーブ
+        channels_   = settings.channels   > 0 ? settings.channels   : 2;
+        bitrate_    = settings.bitrate    > 0 ? settings.bitrate    : 128000;
+        // Float32 インターリーブ: 4 bytes/sample × channels
+        bytesPerFrame_ = static_cast<UInt32>(channels_) * 4u;
 
-        // S16 インターリーブ PCM フォーマット記述子を作成する
-        // AVAssetWriterInput (outputSettings=AAC) に渡す PCM CMSampleBuffer 用
+        // Float32 インターリーブ PCM フォーマット記述子を作成する
+        // AVAssetWriterInput に渡す PCM CMSampleBuffer 用
+        // （AVFoundation 側でターゲットフォーマットに変換される）
         AudioStreamBasicDescription pcmFmt{};
         pcmFmt.mSampleRate       = static_cast<Float64>(sampleRate_);
         pcmFmt.mFormatID         = kAudioFormatLinearPCM;
-        pcmFmt.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-        pcmFmt.mBitsPerChannel   = 16;
+        pcmFmt.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+        pcmFmt.mBitsPerChannel   = 32;
         pcmFmt.mChannelsPerFrame = static_cast<UInt32>(channels_);
         pcmFmt.mFramesPerPacket  = 1;
         pcmFmt.mBytesPerFrame    = bytesPerFrame_;
@@ -1213,7 +1223,7 @@ public:
 
         // タイムベース: 1/sampleRate で PTS をサンプル数単位で管理する
         timeBase_ = {1, sampleRate_};
-        encoderName_ = "avfoundation_pcm_passthrough";
+        encoderName_ = "avfoundation_audio_passthrough";
         return true;
     }
 
@@ -1352,7 +1362,8 @@ private:
         return pkt;
     }
 
-    CMAudioFormatDescriptionRef fmtDesc_ = nullptr;  ///< S16 PCM フォーマット記述子（CMSampleBuffer 作成用）
+    CMAudioFormatDescriptionRef fmtDesc_ = nullptr;  ///< Float32 PCM フォーマット記述子（CMSampleBuffer 作成用）
+    AudioCodec codec_ = AudioCodec::AAC;   ///< 目的コーデック（Muxer の outputSettings 選択に使用）
     PbveError lastError_ = PbveError::None;
     std::string encoderName_;
     TimeBase timeBase_;
@@ -1361,7 +1372,7 @@ private:
     int bitrate_ = 128000;
     UInt32 bytesPerFrame_ = 0;
     int64_t currentPts_ = 0;
-    std::vector<uint8_t> pcmBuffer_;   ///< PCM 蓄積バッファ（1024 サンプル単位でエンコード）
+    std::vector<uint8_t> pcmBuffer_;   ///< PCM 蓄積バッファ（1024 サンプル単位で処理）
 };
 
 } // namespace
