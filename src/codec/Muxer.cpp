@@ -63,6 +63,19 @@ static ComPtr<IMFMediaType> makeVideoOutputMediaType(const EncodedPacket& pkt) {
         MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, pkt.width, pkt.height);
     }
     mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    // ピクセルアスペクト比（1:1）。MP4 シンクの AddStream は PAR を要求する。
+    MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    // フレームレート。pkt.timeBase はフレーム間隔（num/den = den/num fps）。
+    // これが無いと MP4 シンクが AddStream を MF_E_INVALIDMEDIATYPE で拒否する。
+    if (pkt.timeBase.num > 0 && pkt.timeBase.den > 0) {
+        // timeBase = {den, num} で保持されている（streamTimeBase_ = {fpsDen, fpsNum}）
+        // fps = timeBase.den / timeBase.num
+        MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE,
+                            static_cast<UINT32>(pkt.timeBase.den),
+                            static_cast<UINT32>(pkt.timeBase.num));
+    } else {
+        MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, 30, 1);
+    }
     if (pkt.bitrate > 0) {
         mt->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(pkt.bitrate));
     }
@@ -123,6 +136,25 @@ struct Muxer::Impl {
     bool videoStreamAdded  = false;
     bool audioStreamAdded  = false;
     bool writingStarted    = false;
+
+    // IMFSinkWriter は AddStream を BeginWriting より前に「全て」呼ぶ必要がある。
+    // ところがエンコーダ（特に H.264）は数十フレーム分の入力をバッファするため、
+    // ビデオ先頭パケットがオーディオより後から来る。そのまま逐次書き込むと
+    // ビデオの AddStream が BeginWriting 後になり MF_E_INVALIDMEDIATYPE で失敗する。
+    // 対策として全パケットを一旦バッファし、finalize 時に
+    //   1) 出現した全ストリームを AddStream
+    //   2) BeginWriting
+    //   3) 到着順に WriteSample
+    //   4) Finalize
+    // の順で書き出す。
+    struct BufferedPacket {
+        EncodedMediaKind kind = EncodedMediaKind::Unknown;
+        ComPtr<IMFSample> sample;       ///< 書き込むサンプル
+        ComPtr<IMFMediaType> mediaType; ///< AddStream 用メディアタイプ
+    };
+    std::vector<BufferedPacket> buffered;
+    ComPtr<IMFMediaType> videoMediaType;  ///< 最初のビデオパケットのメディアタイプ
+    ComPtr<IMFMediaType> audioMediaType;  ///< 最初のオーディオパケットのメディアタイプ
 #endif
 };
 
@@ -171,6 +203,7 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             impl.lastError = PbveError::IoError;
             return false;
         }
+        impl.nativeMode = true;
 
         auto* sample = static_cast<IMFSample*>(packet.nativeSampleRef.get());
         if (!sample) {
@@ -178,92 +211,39 @@ bool Muxer::writePacket(const EncodedPacket& packet) {
             return false;
         }
 
-        // IMFSinkWriter が未作成なら出力ファイルを指定して作成
-        if (!impl.sinkWriter) {
-            ensureMFStartedForMuxer();
-
-            ComPtr<IMFAttributes> attrs;
-            MFCreateAttributes(&attrs, 4);
-            if (attrs) {
-                // HW トランスフォームを有効化（コンテナライタが内部でトランスコードする場合に有用）
-                attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-            }
-
-            const std::wstring widePath = toWide(impl.path);
-            const HRESULT hr = MFCreateSinkWriterFromURL(
-                widePath.c_str(), nullptr, attrs.Get(), &impl.sinkWriter);
-            if (FAILED(hr) || !impl.sinkWriter) {
-                impl.lastError = PbveError::IoError;
-                return false;
-            }
+        // このパケットに対応するメディアタイプを決定する。
+        // エンコーダが確定した出力メディアタイプ（nativeMediaType）があれば優先。
+        // 無ければパケットのフィールドから再構築する。
+        ComPtr<IMFMediaType> mediaType;
+        if (packet.nativeMediaType) {
+            mediaType = static_cast<IMFMediaType*>(packet.nativeMediaType.get());
         }
-
-        // ストリームがまだ追加されていない場合はここで AddStream する（遅延初期化）
-        if (packet.kind == EncodedMediaKind::Video && !impl.videoStreamAdded) {
-            const auto mediaType = makeVideoOutputMediaType(packet);
-            if (!mediaType) {
-                // 未対応コーデックはスキップ（エラーにしない）
-                impl.nativeMode = true;
-                return true;
-            }
-            HRESULT hr = impl.sinkWriter->AddStream(mediaType.Get(), &impl.videoStreamIndex);
-            if (FAILED(hr)) {
-                impl.lastError = PbveError::IoError;
-                return false;
-            }
-            // エンコード済みパケットを書く場合、入力型も出力型と同一で良い
-            // 失敗しても致命的ではないので続行する
-            impl.sinkWriter->SetInputMediaType(impl.videoStreamIndex, mediaType.Get(), nullptr);
-            impl.videoStreamAdded = true;
+        if (!mediaType) {
+            mediaType = (packet.kind == EncodedMediaKind::Video)
+                        ? makeVideoOutputMediaType(packet)
+                        : (packet.kind == EncodedMediaKind::Audio)
+                          ? makeAudioOutputMediaType(packet)
+                          : ComPtr<IMFMediaType>{};
         }
-
-        if (packet.kind == EncodedMediaKind::Audio && !impl.audioStreamAdded) {
-            const auto mediaType = makeAudioOutputMediaType(packet);
-            if (!mediaType) {
-                // 未対応コーデックはスキップ
-                impl.nativeMode = true;
-                return true;
-            }
-            HRESULT hr = impl.sinkWriter->AddStream(mediaType.Get(), &impl.audioStreamIndex);
-            if (FAILED(hr)) {
-                impl.lastError = PbveError::IoError;
-                return false;
-            }
-            impl.sinkWriter->SetInputMediaType(impl.audioStreamIndex, mediaType.Get(), nullptr);
-            impl.audioStreamAdded = true;
-        }
-
-        // BeginWriting は最初のサンプルを書く直前に 1 度だけ呼ぶ
-        if (!impl.writingStarted) {
-            const HRESULT hr = impl.sinkWriter->BeginWriting();
-            if (FAILED(hr)) {
-                impl.lastError = PbveError::IoError;
-                return false;
-            }
-            impl.writingStarted = true;
-        }
-
-        // ストリームインデックスを解決してサンプルを書き込む
-        DWORD targetStream = static_cast<DWORD>(-1);
-        if (packet.kind == EncodedMediaKind::Video && impl.videoStreamAdded) {
-            targetStream = impl.videoStreamIndex;
-        } else if (packet.kind == EncodedMediaKind::Audio && impl.audioStreamAdded) {
-            targetStream = impl.audioStreamIndex;
-        }
-
-        if (targetStream == static_cast<DWORD>(-1)) {
-            // 対象ストリームが追加されていない場合はスキップ（エラーにしない）
-            impl.nativeMode = true;
+        if (!mediaType) {
+            // 未対応コーデックはスキップ（エラーにしない）
             return true;
         }
 
-        const HRESULT hr = impl.sinkWriter->WriteSample(targetStream, sample);
-        if (FAILED(hr)) {
-            impl.lastError = PbveError::IoError;
-            return false;
+        // 代表メディアタイプ（ストリームあたり最初の 1 つ）を覚えておく
+        if (packet.kind == EncodedMediaKind::Video && !impl.videoMediaType) {
+            impl.videoMediaType = mediaType;
+        } else if (packet.kind == EncodedMediaKind::Audio && !impl.audioMediaType) {
+            impl.audioMediaType = mediaType;
         }
 
-        impl.nativeMode = true;
+        // パケットを到着順にバッファする。実際の AddStream / BeginWriting /
+        // WriteSample / Finalize は finalize() でまとめて行う。
+        Muxer::Impl::BufferedPacket bp;
+        bp.kind      = packet.kind;
+        bp.sample    = sample;       // ComPtr が AddRef する
+        bp.mediaType = mediaType;
+        impl.buffered.push_back(std::move(bp));
         return true;
     }
 
@@ -302,8 +282,71 @@ bool Muxer::finalize() {
     if (!impl.headerWritten) return false;
 
 #ifdef _WIN32
-    // IMFSinkWriter::Finalize() で moov atom 等のフッタを書き込む
-    if (impl.sinkWriter) {
+    // ネイティブ（IMFSinkWriter）モード: バッファした全パケットをここで書き出す。
+    if (impl.nativeMode) {
+        if (impl.buffered.empty()) {
+            // 書くものが無い（全パケットが未対応コーデック等でスキップされた）
+            return true;
+        }
+
+        // 1) SinkWriter を作成
+        ensureMFStartedForMuxer();
+        {
+            ComPtr<IMFAttributes> attrs;
+            MFCreateAttributes(&attrs, 4);
+            if (attrs) {
+                attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            }
+            const std::wstring widePath = toWide(impl.path);
+            const HRESULT hr = MFCreateSinkWriterFromURL(
+                widePath.c_str(), nullptr, attrs.Get(), &impl.sinkWriter);
+            if (FAILED(hr) || !impl.sinkWriter) {
+                impl.lastError = PbveError::IoError;
+                return false;
+            }
+        }
+
+        // 2) BeginWriting より前に全ストリームを AddStream する。
+        //    映像を先に登録する（一般的な MP4 のストリーム順に合わせる）。
+        if (impl.videoMediaType) {
+            HRESULT hr = impl.sinkWriter->AddStream(impl.videoMediaType.Get(), &impl.videoStreamIndex);
+            if (FAILED(hr)) { impl.lastError = PbveError::IoError; return false; }
+            impl.sinkWriter->SetInputMediaType(impl.videoStreamIndex, impl.videoMediaType.Get(), nullptr);
+            impl.videoStreamAdded = true;
+        }
+        if (impl.audioMediaType) {
+            HRESULT hr = impl.sinkWriter->AddStream(impl.audioMediaType.Get(), &impl.audioStreamIndex);
+            if (FAILED(hr)) { impl.lastError = PbveError::IoError; return false; }
+            impl.sinkWriter->SetInputMediaType(impl.audioStreamIndex, impl.audioMediaType.Get(), nullptr);
+            impl.audioStreamAdded = true;
+        }
+
+        // 3) BeginWriting
+        {
+            const HRESULT hr = impl.sinkWriter->BeginWriting();
+            if (FAILED(hr)) { impl.lastError = PbveError::IoError; return false; }
+            impl.writingStarted = true;
+        }
+
+        // 4) バッファしたサンプルを到着順に WriteSample
+        for (auto& bp : impl.buffered) {
+            DWORD targetStream = static_cast<DWORD>(-1);
+            if (bp.kind == EncodedMediaKind::Video && impl.videoStreamAdded) {
+                targetStream = impl.videoStreamIndex;
+            } else if (bp.kind == EncodedMediaKind::Audio && impl.audioStreamAdded) {
+                targetStream = impl.audioStreamIndex;
+            }
+            if (targetStream == static_cast<DWORD>(-1) || !bp.sample) continue;
+
+            const HRESULT hr = impl.sinkWriter->WriteSample(targetStream, bp.sample.Get());
+            if (FAILED(hr)) {
+                impl.lastError = PbveError::IoError;
+                return false;
+            }
+        }
+        impl.buffered.clear();
+
+        // 5) Finalize（moov atom 等のフッタを書き込む）
         const HRESULT hr = impl.sinkWriter->Finalize();
         if (FAILED(hr)) {
             impl.lastError = PbveError::IoError;
@@ -338,6 +381,9 @@ void Muxer::close() {
     impl.videoStreamAdded = false;
     impl.audioStreamAdded = false;
     impl.writingStarted   = false;
+    impl.buffered.clear();
+    impl.videoMediaType.Reset();
+    impl.audioMediaType.Reset();
 #endif // _WIN32
 
     if (impl.rawOut.is_open()) {

@@ -16,6 +16,8 @@
 #include <wmcodecdsp.h>
 // D3D11 Video Acceleration サポートに必要なヘッダ
 #include <d3d11.h>
+// ID3D11Multithread（マルチスレッド保護）は d3d11_4.h で宣言される
+#include <d3d11_4.h>
 #include <dxgi.h>
 #include <algorithm>
 
@@ -47,6 +49,15 @@ static std::shared_ptr<void> makeNativeSampleRef(IMFSample* sample) {
     sample->AddRef();
     return std::shared_ptr<void>(sample, [](void* p) {
         if (p) static_cast<IMFSample*>(p)->Release();
+    });
+}
+
+/// IMFMediaType の COM ライフタイムを shared_ptr<void> で管理するヘルパー
+static std::shared_ptr<void> makeNativeMediaTypeRef(IMFMediaType* mt) {
+    if (!mt) return {};
+    mt->AddRef();
+    return std::shared_ptr<void>(mt, [](void* p) {
+        if (p) static_cast<IMFMediaType*>(p)->Release();
     });
 }
 
@@ -271,6 +282,8 @@ public:
         streamTimeBase_ = streamInfo.timeBase;
         width_ = streamInfo.width;
         height_ = streamInfo.height;
+        codec_ = streamInfo.codec;
+        codecConfig_ = streamInfo.codecConfig;
 
         // サポートするコーデックの入力サブタイプを取得する
         // H264 / HEVC / WMV3 / VC-1 に対応
@@ -320,6 +333,19 @@ public:
                 &d3dDevice_, &featureLevel, nullptr);
 
             if (SUCCEEDED(hrD3D) && d3dDevice_) {
+                // D3D11 デバイスを MFT と共有する場合、マルチスレッド保護を有効化する必要がある。
+                // これを行わないと、MFT 内部のデコードスレッドと呼び出し側スレッドが
+                // デバイスコンテキストを同時に操作してドライバ内でクラッシュする
+                // （特に flush/seek 後の再デコード時）。
+                // ID3D11Multithread はデバイスコンテキストから QueryInterface で取得する。
+                ComPtr<ID3D11DeviceContext> d3dContext;
+                d3dDevice_->GetImmediateContext(&d3dContext);
+                if (d3dContext) {
+                    ComPtr<ID3D11Multithread> mt;
+                    if (SUCCEEDED(d3dContext.As(&mt)) && mt) {
+                        mt->SetMultithreadProtected(TRUE);
+                    }
+                }
                 UINT resetToken = 0;
                 if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, &dxgiDeviceManager_))
                     && dxgiDeviceManager_) {
@@ -351,6 +377,13 @@ public:
         inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inputType->SetGUID(MF_MT_SUBTYPE, inputSubtype);
         MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width_ > 0 ? width_ : 16, height_ > 0 ? height_ : 16);
+        // コーデック設定（SPS/PPS = avcC/hvcC）を入力タイプに設定する。
+        // これが無いと H.264/HEVC デコーダ MFT がシーケンスヘッダを認識できず
+        // フレームを 1 枚もデコードできない。
+        if (!codecConfig_.empty()) {
+            inputType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, codecConfig_.data(),
+                               static_cast<UINT32>(codecConfig_.size()));
+        }
         transform_->SetInputType(0, inputType.Get(), 0);
 
         // 出力メディアタイプを設定する（NV12 を優先。見つからなければ最初の候補を使用）
@@ -398,6 +431,9 @@ public:
     VideoFrame sendPacketAndReceiveFrame(const RawPacket& packet) override {
         if (!transform_) return {};
 
+        // IMFSourceReader（MP4 ネイティブストリーム）は H.264/HEVC を既に
+        // Annex-B バイトストリーム（00 00 00 01 スタートコード、キーフレームには
+        // SPS/PPS をインライン）で配信する。よってパケットはそのまま MFT に入力する。
         const auto input = createSampleFromBytes(
             packet.data.data(),
             static_cast<DWORD>(packet.data.size()),
@@ -409,27 +445,31 @@ public:
         }
 
         HRESULT hr = transform_->ProcessInput(0, input.Get(), 0);
+        // デコーダがまだ前段の出力を抱えている場合（MF_E_NOTACCEPTING）は
+        // 出力をすべて引き取ってから再入力する。
+        if (hr == MF_E_NOTACCEPTING) {
+            drainAllOutputs();
+            hr = transform_->ProcessInput(0, input.Get(), 0);
+        }
         if (FAILED(hr)) {
             lastError_ = PbveError::DecodeFailed;
             return {};
         }
 
         // デコード結果を PTS 順キューに挿入してから先頭を返す（B フレーム対策）
-        VideoFrame decoded = pullOneOutputFrame();
-        if (decoded.isValid()) {
-            insertSortedByPts(decoded);
-        }
+        drainAllOutputs();
         return popFrontDecoded();
     }
 
     VideoFrame drain() override {
         if (!transform_) return {};
+        // 既にキューに残っているフレームがあればまずそれを返す
+        if (!decodedQueue_.empty()) {
+            return popFrontDecoded();
+        }
         transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         // ドレイン時もキューを経由して PTS 順を保証する
-        VideoFrame decoded = pullOneOutputFrame();
-        if (decoded.isValid()) {
-            insertSortedByPts(decoded);
-        }
+        drainAllOutputs();
         return popFrontDecoded();
     }
 
@@ -469,6 +509,42 @@ private:
         return front;
     }
 
+    /// 出力タイプを（再）ネゴシエートする。MF_E_TRANSFORM_STREAM_CHANGE 受信時に呼ぶ。
+    /// NV12 を優先し、見つからなければ最初の候補を使う。outputSubtype_ を更新する。
+    bool renegotiateOutputType() {
+        if (!transform_) return false;
+        for (DWORD i = 0;; ++i) {
+            ComPtr<IMFMediaType> outType;
+            if (FAILED(transform_->GetOutputAvailableType(0, i, &outType))) break;
+            GUID major = GUID_NULL, subtype = GUID_NULL;
+            outType->GetGUID(MF_MT_MAJOR_TYPE, &major);
+            outType->GetGUID(MF_MT_SUBTYPE, &subtype);
+            if (major == MFMediaType_Video && (subtype == MFVideoFormat_NV12 || i == 0)) {
+                if (SUCCEEDED(transform_->SetOutputType(0, outType.Get(), 0))) {
+                    outputSubtype_ = subtype;
+                    // フレームサイズも更新（解像度確定はここで行われる）
+                    UINT32 w = 0, h = 0;
+                    if (SUCCEEDED(MFGetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                        width_ = static_cast<int>(w);
+                        height_ = static_cast<int>(h);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// 取得可能な出力フレームをすべて引き取り、PTS 順キューへ挿入する。
+    /// MF_E_TRANSFORM_STREAM_CHANGE 時は出力タイプを再ネゴシエートして継続する。
+    void drainAllOutputs() {
+        for (;;) {
+            VideoFrame f = pullOneOutputFrame();
+            if (!f.isValid()) break;
+            insertSortedByPts(f);
+        }
+    }
+
     VideoFrame pullOneOutputFrame() {
         if (!transform_) return {};
 
@@ -481,6 +557,23 @@ private:
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
             if (out.pSample) out.pSample->Release();
             return {};
+        }
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            // デコーダが出力フォーマット（解像度等）を確定/変更した。
+            // 出力タイプを再ネゴシエートしてから、同じ呼び出しでもう一度取得を試みる。
+            if (out.pSample) out.pSample->Release();
+            if (!renegotiateOutputType()) {
+                lastError_ = PbveError::DecodeFailed;
+                return {};
+            }
+            out = MFT_OUTPUT_DATA_BUFFER{};
+            out.dwStreamID = 0;
+            out.pSample = createOutputSample(transform_.Get(), 0).Detach();
+            hr = transform_->ProcessOutput(0, 1, &out, &status);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (out.pSample) out.pSample->Release();
+                return {};
+            }
         }
         if (FAILED(hr) || !out.pSample) {
             if (out.pSample) out.pSample->Release();
@@ -551,6 +644,8 @@ private:
     int width_ = 0;
     int height_ = 0;
     GUID outputSubtype_ = GUID_NULL;
+    VideoCodec codec_ = VideoCodec::None;       ///< 入力コーデック種別
+    std::vector<uint8_t> codecConfig_;          ///< コーデック設定（MF_MT_MPEG_SEQUENCE_HEADER 用）
     /// PTS 順ソート済みデコード済みフレームキュー（B フレーム対策）
     std::deque<VideoFrame> decodedQueue_;
 };
@@ -603,7 +698,6 @@ public:
         inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width_, height_);
         MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
-        transform_->SetInputType(0, inputType.Get(), 0);
 
         // 出力メディアタイプ（対象コーデック）を設定する
         ComPtr<IMFMediaType> outputType;
@@ -616,17 +710,37 @@ public:
         outputType->SetGUID(MF_MT_SUBTYPE, outSubtype);
         MFSetAttributeSize(outputType.Get(), MF_MT_FRAME_SIZE, width_, height_);
         MFSetAttributeRatio(outputType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
+        MFSetAttributeRatio(outputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        outputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         outputType->SetUINT32(MF_MT_AVG_BITRATE, settings.bitrate > 0 ? settings.bitrate : 4000000);
-        transform_->SetOutputType(0, outputType.Get(), 0);
+        // H.264/HEVC エンコーダ MFT は「出力タイプを先に設定してから入力タイプを設定」する
+        // 必要がある。逆順だと SetInputType / ProcessInput が
+        // MF_E_TRANSFORM_TYPE_NOT_SET (0xC00D6D60) で失敗し、映像が一切出力されない。
+        hr = transform_->SetOutputType(0, outputType.Get(), 0);
+        if (FAILED(hr)) {
+            lastError_ = PbveError::EncodeFailed;
+            return false;
+        }
+        // 出力タイプ確定後に入力タイプを設定する
+        MFSetAttributeRatio(inputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        hr = transform_->SetInputType(0, inputType.Get(), 0);
+        if (FAILED(hr)) {
+            lastError_ = PbveError::EncodeFailed;
+            return false;
+        }
 
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
         // codecConfig: MFT の出力メディアタイプから SPS/PPS ヘッダを取得する
-        // init 時に一度だけ取得してメンバに保持する
+        // init 時に一度だけ取得してメンバに保持する。
+        // さらに出力メディアタイプそのものを保持し、Muxer の AddStream に
+        // そのまま渡せるようにする（フィールド再構築による型不一致を回避）。
         {
             ComPtr<IMFMediaType> currentOutputType;
             if (SUCCEEDED(transform_->GetOutputCurrentType(0, &currentOutputType)) && currentOutputType) {
+                outputMediaType_ = currentOutputType;
                 UINT32 seqHdrSize = 0;
                 currentOutputType->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &seqHdrSize);
                 if (seqHdrSize > 0) {
@@ -650,17 +764,54 @@ public:
     EncodedPacket encode(const VideoFrame& frame) override {
         if (!transform_) return {};
 
-        const size_t ySize = static_cast<size_t>(frame.width) * frame.height;
-        const size_t uvSize = ySize / 2;
-        std::vector<uint8_t> packed;
-
-        if (frame.format == PixelFormat::NV12 && frame.data.size() >= 2) {
-            packed.reserve(ySize + uvSize);
-            packed.insert(packed.end(), frame.data[0], frame.data[0] + ySize);
-            packed.insert(packed.end(), frame.data[1], frame.data[1] + uvSize);
-        } else {
+        if (frame.format != PixelFormat::NV12 || frame.data.size() < 2
+            || !frame.data[0] || !frame.data[1]) {
             lastError_ = PbveError::EncodeFailed;
             return {};
+        }
+
+        // MFT の入力タイプは width_ x height_（init 時に確定）で固定されている。
+        // 一方デコーダの出力フレームは 16 の倍数に切り上げられることがある
+        // （例: 1080 -> 1088）。両者を一致させるため、エンコーダが期待する
+        // width_ x height_ ぴったりの NV12 連続バッファをここで再構築する。
+        // 各プレーンはソースの linesize（ストライド）を尊重して行単位でコピーする。
+        const int dstW = width_;
+        const int dstH = height_;
+        const size_t ySize  = static_cast<size_t>(dstW) * dstH;
+        const size_t uvSize = ySize / 2;
+        std::vector<uint8_t> packed(ySize + uvSize);
+
+        const int srcYStride  = (!frame.linesize.empty()  && frame.linesize[0] > 0)
+                                ? frame.linesize[0] : frame.width;
+        const int srcUVStride = (frame.linesize.size() > 1 && frame.linesize[1] > 0)
+                                ? frame.linesize[1] : frame.width;
+        const int copyW   = std::min(dstW, frame.width);
+        const int copyYH  = std::min(dstH, frame.height);
+        const int copyUVH = std::min(dstH / 2, frame.height / 2);
+
+        // Y プレーン
+        for (int r = 0; r < copyYH; ++r) {
+            memcpy(packed.data() + static_cast<size_t>(r) * dstW,
+                   frame.data[0] + static_cast<size_t>(r) * srcYStride,
+                   static_cast<size_t>(copyW));
+        }
+        // 末尾の行が不足する場合（dstH > frame.height）は最終行を複製してパディング
+        for (int r = copyYH; r < dstH; ++r) {
+            memcpy(packed.data() + static_cast<size_t>(r) * dstW,
+                   packed.data() + static_cast<size_t>(copyYH - 1) * dstW,
+                   static_cast<size_t>(dstW));
+        }
+        // UV プレーン（インターリーブ。幅は Y と同じ、高さは半分）
+        uint8_t* uvDst = packed.data() + ySize;
+        for (int r = 0; r < copyUVH; ++r) {
+            memcpy(uvDst + static_cast<size_t>(r) * dstW,
+                   frame.data[1] + static_cast<size_t>(r) * srcUVStride,
+                   static_cast<size_t>(copyW));
+        }
+        for (int r = copyUVH; r < dstH / 2; ++r) {
+            memcpy(uvDst + static_cast<size_t>(r) * dstW,
+                   uvDst + static_cast<size_t>(copyUVH - 1) * dstW,
+                   static_cast<size_t>(dstW));
         }
 
         // input sample の duration = 1フレーム分の HNS（推定値）
@@ -677,18 +828,43 @@ public:
         }
 
         HRESULT hr = transform_->ProcessInput(0, input.Get(), 0);
+        // H.264 エンコーダ MFT が前段の出力を抱えている場合（MF_E_NOTACCEPTING）は
+        // 出力をすべて引き取ってから再入力する。
+        if (hr == MF_E_NOTACCEPTING) {
+            collectAvailableOutputs();
+            hr = transform_->ProcessInput(0, input.Get(), 0);
+        }
         if (FAILED(hr)) {
             lastError_ = PbveError::EncodeFailed;
             return {};
         }
 
-        return pullOneEncodedPacket();
+        // 入力後、取得可能な出力をすべてキューへ集める
+        collectAvailableOutputs();
+
+        // 1 パケット返す（残りは次回 encode/drain で返す）
+        if (!pendingPackets_.empty()) {
+            EncodedPacket p = std::move(pendingPackets_.front());
+            pendingPackets_.pop_front();
+            return p;
+        }
+        return {};
     }
 
     EncodedPacket drain() override {
         if (!transform_) return {};
-        transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        return pullOneEncodedPacket();
+        // ドレインメッセージは一度だけ送り、残出力をすべてキューへ集める
+        if (!drainRequested_) {
+            transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            drainRequested_ = true;
+            collectAvailableOutputs();
+        }
+        if (!pendingPackets_.empty()) {
+            EncodedPacket p = std::move(pendingPackets_.front());
+            pendingPackets_.pop_front();
+            return p;
+        }
+        return {};
     }
 
     HwAccelType getActiveHwAccel() const override { return activeHwAccel_; }
@@ -705,25 +881,111 @@ public:
     }
 
 private:
-    EncodedPacket pullOneEncodedPacket() {
-        MFT_OUTPUT_DATA_BUFFER out{};
-        out.dwStreamID = 0;
-        out.pSample = createOutputSample(transform_.Get(), 0).Detach();
-
-        DWORD status = 0;
-        HRESULT hr = transform_->ProcessOutput(0, 1, &out, &status);
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-            if (out.pSample) out.pSample->Release();
-            return {};
+    /// MFT の現在の出力タイプから SPS/PPS と outputMediaType_ を取り込む。
+    void captureOutputType(IMFMediaType* mt) {
+        if (!mt) return;
+        outputMediaType_ = mt;
+        UINT32 sz = 0;
+        mt->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &sz);
+        if (sz > 0) {
+            codecConfig_.resize(sz);
+            mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, codecConfig_.data(), sz, nullptr);
         }
-        if (FAILED(hr) || !out.pSample) {
-            if (out.pSample) out.pSample->Release();
-            lastError_ = PbveError::EncodeFailed;
-            return {};
+    }
+
+    /// MF_E_TRANSFORM_STREAM_CHANGE 受信時に出力タイプを再ネゴシエートする。
+    /// 利用可能な出力タイプを取得し、対象サブタイプに一致するものを SetOutputType する。
+    /// これを行わないとエンコーダが STREAM_CHANGE を返し続けて出力が出ない。
+    /// 重要: SetOutputType をストリーム途中で複数回呼ぶと一部 MFT は内部バッファを
+    /// フラッシュしてしまい、ルックアヘッド中のフレームが失われる。そのため
+    /// SetOutputType による再ネゴシエーションは「一度だけ」行い、以降は現在の
+    /// 出力タイプを読み取るだけ（codecConfig 更新のみ）にする。
+    void renegotiateOutputType() {
+        if (!transform_) return;
+
+        // 既に一度再設定済みなら、現在の出力タイプを読み取るだけにする
+        if (outputTypeRenegotiated_) {
+            ComPtr<IMFMediaType> cur;
+            if (SUCCEEDED(transform_->GetOutputCurrentType(0, &cur)) && cur) {
+                captureOutputType(cur.Get());
+            }
+            return;
         }
 
-        ComPtr<IMFSample> sample;
-        sample.Attach(out.pSample);
+        const GUID wantSubtype = videoCodecToMfSubtype(codec_);
+        for (DWORD i = 0;; ++i) {
+            ComPtr<IMFMediaType> outType;
+            HRESULT hr = transform_->GetOutputAvailableType(0, i, &outType);
+            if (FAILED(hr) || !outType) break;
+            GUID subtype = GUID_NULL;
+            outType->GetGUID(MF_MT_SUBTYPE, &subtype);
+            if (subtype == wantSubtype || wantSubtype == GUID_NULL) {
+                if (SUCCEEDED(transform_->SetOutputType(0, outType.Get(), 0))) {
+                    outputTypeRenegotiated_ = true;
+                    ComPtr<IMFMediaType> cur;
+                    if (SUCCEEDED(transform_->GetOutputCurrentType(0, &cur)) && cur) {
+                        captureOutputType(cur.Get());
+                    } else {
+                        captureOutputType(outType.Get());
+                    }
+                    return;
+                }
+            }
+        }
+        // 一致タイプが見つからなくても現在のタイプは読んでおく
+        ComPtr<IMFMediaType> cur;
+        if (SUCCEEDED(transform_->GetOutputCurrentType(0, &cur)) && cur) {
+            captureOutputType(cur.Get());
+        }
+    }
+
+    /// 取得可能な出力パケットをすべて引き取り pendingPackets_ へ積む。
+    /// H.264 エンコーダ MFT は GOP/ルックアヘッドのため複数入力後にまとめて
+    /// 出力するので、NEED_MORE_INPUT になるまでループする。
+    /// STREAM_CHANGE 時は新しい出力タイプを確定して継続する。
+    void collectAvailableOutputs() {
+        if (!transform_) return;
+        for (int guard = 0; guard < 4096; ++guard) {
+            MFT_OUTPUT_DATA_BUFFER out{};
+            out.dwStreamID = 0;
+            out.pSample = createOutputSample(transform_.Get(), 0).Detach();
+
+            DWORD status = 0;
+            HRESULT hr = transform_->ProcessOutput(0, 1, &out, &status);
+
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (out.pSample) out.pSample->Release();
+                return;
+            }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                // エンコーダが出力タイプの確定（STREAM_CHANGE）を通知してきた。
+                // 一度だけ出力タイプを再設定し、以降は現在のタイプを読むだけにする
+                // （複数回 SetOutputType するとバッファがフラッシュされてフレーム落ち）。
+                // この ProcessOutput ではサンプルは得られないので、ループを抜けて
+                // 次の入力を待つ（NEED_MORE_INPUT と同等に扱う）。
+                if (out.pSample) out.pSample->Release();
+                renegotiateOutputType();
+                return;
+            }
+            if (FAILED(hr) || !out.pSample) {
+                if (out.pSample) out.pSample->Release();
+                if (FAILED(hr)) lastError_ = PbveError::EncodeFailed;
+                return;
+            }
+
+            ComPtr<IMFSample> sample;
+            sample.Attach(out.pSample);
+
+            EncodedPacket pkt = buildPacketFromSample(sample.Get());
+            if (pkt.isValid()) {
+                pendingPackets_.push_back(std::move(pkt));
+            }
+        }
+    }
+
+    /// IMFSample（エンコード済み H.264/HEVC）から EncodedPacket を構築する。
+    EncodedPacket buildPacketFromSample(IMFSample* sample) {
+        if (!sample) return {};
 
         ComPtr<IMFMediaBuffer> contiguous;
         if (FAILED(sample->ConvertToContiguousBuffer(&contiguous)) || !contiguous) {
@@ -741,8 +1003,6 @@ private:
 
         LONGLONG sampleTime = 0;
         sample->GetSampleTime(&sampleTime);
-
-        // サンプル duration を取得（HNS → PTS 変換）
         LONGLONG sampleDuration = 0;
         sample->GetSampleDuration(&sampleDuration);
 
@@ -764,13 +1024,19 @@ private:
         pkt.codecConfig = codecConfig_;
         pkt.data.assign(data, data + curLen);
         // IMFSample の COM ライフタイムを shared_ptr で管理
-        pkt.nativeSampleRef = makeNativeSampleRef(sample.Get());
+        pkt.nativeSampleRef = makeNativeSampleRef(sample);
+        // エンコーダが確定した出力メディアタイプを添付する（Muxer の AddStream 用）
+        if (outputMediaType_) {
+            pkt.nativeMediaType = makeNativeMediaTypeRef(outputMediaType_.Get());
+        }
 
         contiguous->Unlock();
         return pkt;
     }
 
     ComPtr<IMFTransform> transform_;
+    /// エンコーダが確定した出力メディアタイプ（Muxer の AddStream に渡す）
+    ComPtr<IMFMediaType> outputMediaType_;
     HwAccelType activeHwAccel_ = HwAccelType::None;
     std::string encoderName_;
     PbveError lastError_ = PbveError::None;
@@ -780,6 +1046,10 @@ private:
     int streamIndex_ = 0;
     VideoCodec codec_ = VideoCodec::None;           ///< 設定コーデック種別
     std::vector<uint8_t> codecConfig_;              ///< SPS/PPS ヘッダ（init 時に取得）
+    /// encode 中に MF_E_NOTACCEPTING で先取りしたパケットの保留キュー
+    std::deque<EncodedPacket> pendingPackets_;
+    bool drainRequested_ = false;                   ///< MFT_MESSAGE_COMMAND_DRAIN 送信済みフラグ
+    bool outputTypeRenegotiated_ = false;           ///< STREAM_CHANGE で出力タイプ再設定済みか
 };
 
 // ============================================================
@@ -1014,6 +1284,21 @@ public:
                     pcmData[(i * ch + c) * 2 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
                 }
             }
+        } else if (frame.format == SampleFormat::FLT && !frame.data.empty()) {
+            // float interleaved → S16 interleaved 変換
+            // （シーケンスの外部音声バッファはこの形式で渡される）
+            const float* src = reinterpret_cast<const float*>(frame.data[0].data());
+            const size_t avail = frame.data[0].size() / sizeof(float);
+            for (int i = 0; i < numSamples; ++i) {
+                for (int c = 0; c < ch; ++c) {
+                    const size_t idx = static_cast<size_t>(i) * ch + c;
+                    const float v = (idx < avail)
+                                    ? std::max(-1.0f, std::min(1.0f, src[idx])) : 0.0f;
+                    const int16_t s = static_cast<int16_t>(v * 32767.0f);
+                    pcmData[idx * 2]     = static_cast<uint8_t>(s & 0xFF);
+                    pcmData[idx * 2 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
+                }
+            }
         } else {
             lastError_ = PbveError::EncodeFailed;
             return {};
@@ -1142,6 +1427,7 @@ public:
         sampleRate_     = streamInfo.sampleRate > 0 ? streamInfo.sampleRate : 44100;
         channels_       = streamInfo.channels > 0 ? streamInfo.channels : 2;
         streamTimeBase_ = streamInfo.timeBase;
+        codecConfig_    = streamInfo.codecConfig;
 
         // PCM 系コーデックはパススルー処理（MFT 不要）
         if (streamInfo.codec == AudioCodec::PCM_S16LE ||
@@ -1169,7 +1455,11 @@ public:
             return false;
         }
 
-        // 入力タイプ: AAC (ADTS 形式: ペイロードタイプ 1)
+        // 入力タイプ: AAC (raw AAC, ペイロードタイプ 0)
+        // IMFSourceReader のネイティブ MP4 AAC ストリームは raw AAC（payloadType=0）で
+        // 配信される。MS AAC デコーダ MFT は MF_MT_USER_DATA に HEAACWAVEINFO 形式の
+        // ブロブ（wfx を除く 12 バイト + AudioSpecificConfig）を要求するため、
+        // デマルチプレクサがネイティブタイプから取得した codecConfig をそのまま設定する。
         ComPtr<IMFMediaType> inputType;
         MFCreateMediaType(&inputType);
         inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -1177,7 +1467,26 @@ public:
         inputType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate_);
         inputType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels_);
         inputType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-        inputType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 1); // ADTS
+        inputType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0); // raw AAC
+
+        // MF_MT_USER_DATA を設定する。codecConfig（ネイティブタイプの MF_MT_USER_DATA）が
+        // あればそれを使う。無い場合は最低限の HEAACWAVEINFO 残り部 12 バイトを構築する。
+        if (codecConfig_.size() >= 12) {
+            inputType->SetBlob(MF_MT_USER_DATA, codecConfig_.data(),
+                               static_cast<UINT32>(codecConfig_.size()));
+        } else {
+            // HEAACWAVEINFO の wfx を除く部分:
+            //   wPayloadType(2)=0, wAudioProfileLevelIndication(2)=0xFE(unknown),
+            //   wStructType(2)=0, wReserved1(2)=0, dwReserved2(4)=0
+            // 続けて AudioSpecificConfig（あれば）を付与する。
+            std::vector<uint8_t> userData(12, 0);
+            userData[2] = 0xFE; // wAudioProfileLevelIndication = 0xFE (unknown)
+            if (!codecConfig_.empty()) {
+                userData.insert(userData.end(), codecConfig_.begin(), codecConfig_.end());
+            }
+            inputType->SetBlob(MF_MT_USER_DATA, userData.data(),
+                               static_cast<UINT32>(userData.size()));
+        }
         if (FAILED(transform_->SetInputType(0, inputType.Get(), 0))) {
             lastError_ = PbveError::CodecNotFound;
             return false;
@@ -1245,6 +1554,13 @@ public:
         if (!input) { lastError_ = PbveError::DecodeFailed; return {}; }
 
         HRESULT hr = transform_->ProcessInput(0, input.Get(), 0);
+        // デコーダが出力を抱えている場合は引き取ってから再入力する
+        if (hr == MF_E_NOTACCEPTING) {
+            AudioFrame pending = pullOneAudioFrame();
+            hr = transform_->ProcessInput(0, input.Get(), 0);
+            if (FAILED(hr)) { lastError_ = PbveError::DecodeFailed; return {}; }
+            if (pending.isValid()) return pending;
+        }
         if (FAILED(hr)) { lastError_ = PbveError::DecodeFailed; return {}; }
 
         return pullOneAudioFrame();
@@ -1272,6 +1588,31 @@ public:
     }
 
 private:
+    /// 出力タイプ（PCM）を再選択する。MF_E_TRANSFORM_STREAM_CHANGE 受信時に呼ぶ。
+    /// 確定したサンプルレート・チャンネル数を取得して更新する。
+    bool renegotiateOutputType() {
+        if (!transform_) return false;
+        for (DWORD i = 0; ; ++i) {
+            ComPtr<IMFMediaType> outType;
+            if (FAILED(transform_->GetOutputAvailableType(0, i, &outType))) break;
+            GUID subtype = GUID_NULL;
+            outType->GetGUID(MF_MT_SUBTYPE, &subtype);
+            if (subtype == MFAudioFormat_PCM) {
+                if (SUCCEEDED(transform_->SetOutputType(0, outType.Get(), 0))) {
+                    UINT32 sr = 0, ch = 0;
+                    if (SUCCEEDED(outType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr)) && sr > 0) {
+                        sampleRate_ = static_cast<int>(sr);
+                    }
+                    if (SUCCEEDED(outType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch)) && ch > 0) {
+                        channels_ = static_cast<int>(ch);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     AudioFrame pullOneAudioFrame() {
         MFT_OUTPUT_DATA_BUFFER out{};
         out.pSample = createOutputSample(transform_.Get(), 0).Detach();
@@ -1281,6 +1622,21 @@ private:
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
             if (out.pSample) out.pSample->Release();
             return {};
+        }
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            // AAC デコーダが出力フォーマットを確定/変更した。PCM 出力を再選択して再取得する。
+            if (out.pSample) out.pSample->Release();
+            if (!renegotiateOutputType()) {
+                lastError_ = PbveError::DecodeFailed;
+                return {};
+            }
+            out = MFT_OUTPUT_DATA_BUFFER{};
+            out.pSample = createOutputSample(transform_.Get(), 0).Detach();
+            hr = transform_->ProcessOutput(0, 1, &out, &status);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (out.pSample) out.pSample->Release();
+                return {};
+            }
         }
         if (FAILED(hr) || !out.pSample) {
             if (out.pSample) out.pSample->Release();
@@ -1321,6 +1677,7 @@ private:
     int sampleRate_         = 44100;
     int channels_           = 2;
     bool isPCM_             = false; ///< PCM パススルーモードフラグ
+    std::vector<uint8_t> codecConfig_;  ///< AAC の MF_MT_USER_DATA（AudioSpecificConfig 等）
 };
 
 } // namespace

@@ -411,6 +411,16 @@ bool pbVideoEngine::open(const std::string& path) {
     auto priorities = m_impl->hwPriority.empty()
                       ? hwMgr.getAvailable()
                       : m_impl->hwPriority;
+    // HW 優先・SW 自動フォールバック: 優先リストに None が無ければ末尾に追加する。
+    // これにより、HW デコーダが見つからない / GPU がそのコーデックを HW デコード
+    // できない環境では、エラーにせず SW デコードへ自動的にフォールバックする。
+    {
+        bool hasNone = false;
+        for (auto t : priorities) {
+            if (t == HwAccelType::None) { hasNone = true; break; }
+        }
+        if (!hasNone) priorities.push_back(HwAccelType::None);
+    }
 
     // 3. 動画デコーダ初期化
     if (info.hasVideo()) {
@@ -1037,9 +1047,26 @@ bool pbVideoEngine::exportRange(
             const auto& vsi = info.videoStreams[0];
             if (videoSettings.width  <= 0) videoSettings.width  = vsi.width;
             if (videoSettings.height <= 0) videoSettings.height = vsi.height;
-            // フレームレートも未指定ならソースから引き継ぐ
-            if (videoSettings.frameRate.num <= 0 || videoSettings.frameRate.den <= 0) {
+
+            // フレームレートの決定:
+            //   ソースのフレームレートが有効なら、それを既定として使う（再エンコードは
+            //   ソースと同じレートが基本）。プロファイル側のフレームレートは「明示的に
+            //   ソースより意味のある値」が来た場合のみ尊重する。
+            //   呼び出し側の既定値が {1,1}（= 1fps プレースホルダ）のまま渡ってくると、
+            //   各フレームの duration が 1 秒になり総尺と fps が壊れるため、
+            //   未指定・プレースホルダ・ソース以下のときはソースのレートで上書きする。
+            const bool srcRateValid =
+                (vsi.frameRate.num > 0 && vsi.frameRate.den > 0);
+            const bool profileRateMeaningful =
+                (videoSettings.frameRate.num > 0 && videoSettings.frameRate.den > 0 &&
+                 // 1fps 以下はプレースホルダ扱い（実用的な動画レートではない）
+                 static_cast<long long>(videoSettings.frameRate.num) >
+                     static_cast<long long>(videoSettings.frameRate.den));
+            if (srcRateValid && !profileRateMeaningful) {
                 videoSettings.frameRate = vsi.frameRate;
+            } else if (!profileRateMeaningful) {
+                // ソースも無効でプロファイルも無効なら 30fps を既定にする
+                videoSettings.frameRate = TimeBase{30, 1};
             }
         }
 
@@ -1236,6 +1263,25 @@ bool pbVideoEngine::exportRange(
         }
     }
 
+    // --- ビデオデコーダのドレイン ---
+    // B フレーム再オーダリングのため、デコーダは表示順で未出力のフレームを
+    // 内部に抱えていることがある。ループは「パケット pts >= endPts」で終了するが、
+    // デコード順 != 表示順のため、終了時点でまだ endPts 手前の表示フレームが
+    // デコーダ内に残っている。これらをドレインしてエンコードしないと末尾の映像が
+    // 欠落する（例: 3秒指定なのに約2.2秒で切れる）。
+    if (vEncoder && m_impl->videoDecoder) {
+        while (true) {
+            auto frame = m_impl->videoDecoder->drain();
+            if (!frame.isValid()) break;
+            if (frame.pts > endPts) continue;  // 範囲外は捨てる
+            auto encoded = vEncoder->encode(frame);
+            if (encoded.isValid()) {
+                muxer->writePacket(encoded);
+            }
+            writeExtAudioUpTo(frame.presentationTimeSec());
+        }
+    }
+
     // --- ビデオドレイン + markVideoAsFinished ---
     // ビデオのドレインを完了させてからmarkAsFinishedする（残り音声書き込み前）
     if (vEncoder) {
@@ -1251,8 +1297,12 @@ bool pbVideoEngine::exportRange(
     }
 
     // --- 残り外部音声の書き込み（ビデオ終端以降の音声、またはインターリーブで未書き込みの分）---
+    // エクスポート範囲（endPts）を超える分は書かない。外部音声バッファが
+    // ビデオより長い場合に音声だけ伸びて総尺が狂うのを防ぐ。
     if (useExternalAudio && aEncoder && extTotalSamps > 0 && extAudioWritePos < extTotalSamps) {
-        writeExtAudioUpTo(extStartSec + static_cast<double>(extTotalSamps) / extSR);
+        const double extEndSec    = extStartSec + static_cast<double>(extTotalSamps) / extSR;
+        const double rangeEndSec  = ptsToSeconds(endPts, videoTb);
+        writeExtAudioUpTo(std::min(extEndSec, rangeEndSec));
     }
 
     // --- ドレイン ---

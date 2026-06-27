@@ -194,12 +194,43 @@ struct Demuxer::Impl {
                     if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr))) asi.sampleRate = static_cast<int>(sr);
                     if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch))) asi.channels = static_cast<int>(ch);
                     if (SUCCEEDED(mt->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &br))) asi.bitrate = static_cast<int64_t>(br) * 8;
+
+                    // AAC デコーダ MFT が要求する MF_MT_USER_DATA（HEAACWAVEINFO 残り部 +
+                    // AudioSpecificConfig）をネイティブ音声タイプから取得して保持する。
+                    UINT32 udSize = 0;
+                    if (SUCCEEDED(mt->GetBlobSize(MF_MT_USER_DATA, &udSize)) && udSize > 0) {
+                        asi.codecConfig.resize(udSize);
+                        mt->GetBlob(MF_MT_USER_DATA, asi.codecConfig.data(), udSize, nullptr);
+                    }
+
                     asi.timeBase = {1, asi.sampleRate > 0 ? asi.sampleRate : 10000000};
                     asi.durationSec = cachedInfo.durationSec;
                     asi.durationPts = secondsToPts(asi.durationSec, asi.timeBase);
                     cachedInfo.audioStreams.push_back(asi);
                     cachedInfo.defaultAudioStreamIndex = asi.streamIndex;
                     defaultAudioIdx = asi.streamIndex;
+                }
+            }
+        }
+
+        // ReadSample(MF_SOURCE_READER_ANY_STREAM) は実際の数値ストリームインデックス
+        // （0,1,...）を返すため、MF_SOURCE_READER_FIRST_VIDEO/AUDIO_STREAM の
+        // セレクタ定数（0xFFFFFFFC 等）のままだと readOne() の比較に一致しない。
+        // 実ストリームを major type で走査して数値インデックスへ解決する。
+        {
+            for (DWORD i = 0; i < 64; ++i) {
+                ComPtr<IMFMediaType> mt;
+                HRESULT hr = reader->GetNativeMediaType(i, 0, &mt);
+                if (hr == MF_E_INVALIDSTREAMNUMBER) break; // これ以上ストリームは無い
+                if (FAILED(hr) || !mt) continue;
+                GUID major = GUID_NULL;
+                mt->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                if (major == MFMediaType_Video && defaultVideoIdx >= 0
+                    && videoMfStream == MF_SOURCE_READER_FIRST_VIDEO_STREAM) {
+                    videoMfStream = i;
+                } else if (major == MFMediaType_Audio && defaultAudioIdx >= 0
+                    && audioMfStream == MF_SOURCE_READER_FIRST_AUDIO_STREAM) {
+                    audioMfStream = i;
                 }
             }
         }
@@ -276,7 +307,16 @@ Demuxer::~Demuxer() { close(); }
 
 bool Demuxer::open(const std::string& path) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    close();
+    // 注意: close() は同じ m_impl->mutex を再ロックするため、ロック保持中に呼ぶと
+    // 非再帰 std::mutex の二重ロック（UB → MSVC で __fastfail/クラッシュ）になる。
+    // ロック内では直接リセットする。
+    m_impl->reader.Reset();
+    m_impl->cachedInfo = {};
+    m_impl->defaultVideoIdx = -1;
+    m_impl->defaultAudioIdx = -1;
+    m_impl->videoMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    m_impl->audioMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    m_impl->opened = false;
     if (!m_impl->initReader(path)) return false;
     if (!m_impl->buildStreamInfo(path)) return false;
     m_impl->opened = true;

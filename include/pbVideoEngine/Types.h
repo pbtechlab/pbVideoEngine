@@ -327,6 +327,7 @@ struct AudioStreamInfo {
     double durationSec = 0.0;
     int64_t bitrate = 0;
     std::string codecName;
+    std::vector<uint8_t> codecConfig;   ///< AudioSpecificConfig 等のコーデック設定（AACデコーダのMF_MT_USER_DATA用）
 };
 
 /// ファイル全体の情報

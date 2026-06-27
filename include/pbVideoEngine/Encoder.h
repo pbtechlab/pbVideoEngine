@@ -37,6 +37,10 @@ struct EncodedPacket {
     bool isKeyFrame = false;
     std::vector<uint8_t> data;
     std::shared_ptr<void> nativeSampleRef;  ///< CMSampleBufferRef / IMFSample など
+    /// エンコーダが確定した出力メディアタイプ（Windows: IMFMediaType*）。
+    /// Muxer が AddStream / SetInputMediaType にそのまま使うことで、
+    /// フィールドからの再構築による MF_E_INVALIDMEDIATYPE を回避する。
+    std::shared_ptr<void> nativeMediaType;
 
     // Muxer が AddStream / SetInputMediaType を実行するためのメタデータ
     // （最初の writePacket 時に Muxer 側でストリームを遅延初期化するために使用）
