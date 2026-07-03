@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -569,6 +570,14 @@ struct ExportProfile {
     std::vector<std::vector<float>> externalAudioData;
     int externalAudioChannels = 0;
     int externalAudioSampleRate = 0;
+
+    /// キャンセル要求フラグ（呼び出し側所有・省略可／後方互換のため既定は nullptr）。
+    /// 非 null を設定すると exportRange()/exportTimeline() 実行中にフレーム単位で
+    /// 読み取られ、true になった時点で安全に中断する。中断時は出力を finalize せず
+    /// false を返し、getLastError() が PbveError::ExportCancelled になる（呼び出し側は
+    /// これでキャンセルと失敗を判別できる）。部分出力ファイルの削除は呼び出し側の責務。
+    /// フラグの寿命はエクスポート完了まで呼び出し側が保証すること。
+    std::atomic<bool>* cancelRequested = nullptr;
 };
 
 // ============================================================

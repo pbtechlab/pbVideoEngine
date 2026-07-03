@@ -1014,6 +1014,24 @@ bool pbVideoEngine::exportRange(
         "Export: " + profile.outputPath +
         " PTS[" + std::to_string(startPts) + " - " + std::to_string(endPts) + "]");
 
+    // --- キャンセル判定ヘルパ ---
+    // profile.cancelRequested が非 null のときのみ有効（null なら従来どおり中断なし）。
+    // atomic 読み取りのみなのでフレーム単位で呼んでも十分軽い。
+    const auto cancelled = [&profile]() -> bool {
+        return profile.cancelRequested != nullptr &&
+               profile.cancelRequested->load(std::memory_order_relaxed);
+    };
+    // キャンセル時の共通中断処理: Muxer を finalize せずに抜ける。
+    // Windows(IMFSinkWriter) は finalize 時に一括書き出しのため出力ファイルは
+    // 生成されない。他経路では部分ファイルが残り得るが、その削除は呼び出し側の責務
+    //（getLastError()==ExportCancelled で判別できる）。エンコーダ/Muxer は
+    // unique_ptr のデストラクタで安全に解放される。
+    const auto abortCancelled = [&]() -> bool {
+        m_impl->setError(PbveError::ExportCancelled,
+                         "Export cancelled: " + profile.outputPath);
+        return false;
+    };
+
     auto info = getStreamInfo();
 
     // --- コンテナ形式を拡張子から推測 ---
@@ -1140,10 +1158,13 @@ bool pbVideoEngine::exportRange(
     const TimeBase extAudioTb = {1, extSR};
 
     // インターリーブ書き込みヘルパー：currentSec までの音声チャンクをまとめて書き込む
+    // （キャンセル要求時はチャンク境界で即座に打ち切る。呼び出し元のループ先頭の
+    //   チェックで exportRange 全体が中断される）
     auto writeExtAudioUpTo = [&](double currentSec) {
         if (!useExternalAudio || !aEncoder || extTotalSamps == 0) return;
         const int targetPos = static_cast<int>((currentSec - extStartSec) * extSR);
-        while (extAudioWritePos < targetPos && extAudioWritePos < extTotalSamps) {
+        while (extAudioWritePos < targetPos && extAudioWritePos < extTotalSamps
+               && !cancelled()) {
             const int actual = std::min(extChunkSize, extTotalSamps - extAudioWritePos);
             std::vector<uint8_t> f32Buf(static_cast<size_t>(actual * extNumCh) * sizeof(float));
             auto* dst = reinterpret_cast<float*>(f32Buf.data());
@@ -1187,6 +1208,9 @@ bool pbVideoEngine::exportRange(
         : endPts;
 
     while (!(videoDone && audioDone)) {
+        // キャンセル要求はパケット単位（≒フレーム単位）でチェックする。
+        if (cancelled()) return abortCancelled();
+
         auto pkt = m_impl->demuxer->readNextPacket();
         if (!pkt.isValid()) {
             break;
@@ -1271,6 +1295,7 @@ bool pbVideoEngine::exportRange(
     // 欠落する（例: 3秒指定なのに約2.2秒で切れる）。
     if (vEncoder && m_impl->videoDecoder) {
         while (true) {
+            if (cancelled()) return abortCancelled(); // ドレイン中もフレーム単位で中断可
             auto frame = m_impl->videoDecoder->drain();
             if (!frame.isValid()) break;
             if (frame.pts > endPts) continue;  // 範囲外は捨てる
@@ -1281,6 +1306,9 @@ bool pbVideoEngine::exportRange(
             writeExtAudioUpTo(frame.presentationTimeSec());
         }
     }
+
+    // キャンセル済みなら完成処理（エンコーダドレイン/残り音声/finalize）へ進まない。
+    if (cancelled()) return abortCancelled();
 
     // --- ビデオドレイン + markVideoAsFinished ---
     // ビデオのドレインを完了させてからmarkAsFinishedする（残り音声書き込み前）
@@ -1320,6 +1348,9 @@ bool pbVideoEngine::exportRange(
             muxer->writePacket(ep);
         }
     }
+    // 残り外部音声フラッシュ中（writeExtAudioUpTo 内）にキャンセルされた場合は
+    // ここで捕捉し、finalize（=完成ファイル生成）へ進まず中断する。
+    if (cancelled()) return abortCancelled();
     if (!muxer->finalize()) {
         m_impl->setError(PbveError::IoError, "Muxer finalize failed");
         return false;
