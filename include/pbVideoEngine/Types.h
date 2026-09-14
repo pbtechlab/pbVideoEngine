@@ -556,6 +556,22 @@ struct AudioEncodeSettings {
     SampleFormat sampleFormat = SampleFormat::None;  ///< None=自動
 };
 
+/// エクスポート時に出力フレームへ重ねる画像（テロップ・ロゴなど）
+struct OverlayImage {
+    int x = 0;                 ///< 出力フレーム内の左上 X [px]
+    int y = 0;                 ///< 出力フレーム内の左上 Y [px]
+    int width = 0;             ///< 画像の幅 [px]
+    int height = 0;            ///< 画像の高さ [px]
+    std::vector<uint8_t> rgba; ///< width*height*4。RGBA 8bit・非乗算（ストレート）アルファ
+};
+
+/// 出力フレームごとに呼ばれ、そのフレームへ重ねる画像を返すコールバック。
+/// timeSec はタイムライン上の時刻 [秒]、frameWidth/frameHeight は出力解像度。
+/// 重ねる画像があれば out を埋めて true、無ければ false を返す。
+/// exportTimelineRange() / exportTimeline() のエクスポートスレッドから呼ばれる。
+using OverlayProvider =
+    std::function<bool(double timeSec, int frameWidth, int frameHeight, OverlayImage& out)>;
+
 /// エクスポートプロファイル全体
 struct ExportProfile {
     std::string outputPath;
@@ -578,6 +594,10 @@ struct ExportProfile {
     /// これでキャンセルと失敗を判別できる）。部分出力ファイルの削除は呼び出し側の責務。
     /// フラグの寿命はエクスポート完了まで呼び出し側が保証すること。
     std::atomic<bool>* cancelRequested = nullptr;
+
+    /// 出力フレームへ重ねる画像の提供元（省略可）。exportTimelineRange()/exportTimeline()
+    /// で、クリップの合成・暗転の後に各フレームへアルファブレンドする。
+    OverlayProvider overlayProvider;
 };
 
 // ============================================================

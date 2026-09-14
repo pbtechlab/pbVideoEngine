@@ -758,8 +758,12 @@ VideoFrame pbVideoEngine::seekToPtsAccurate(int64_t pts, const SeekOptions& opti
     while (true) {
         auto pkt = m_impl->demuxer->readNextPacket();
         if (!pkt.isValid()) {
-            auto drainFrame = m_impl->videoDecoder->drain();
-            if (drainFrame.isValid()) {
+            // EOS: デコーダは先読みのため末尾の複数フレームを内部に抱えている。
+            // 1 枚だけ取り出して諦めると、末尾付近へのシークで手前のフレームが返るので、
+            // 目標に届くかデコーダが空になるまで取り出し続ける。
+            while (true) {
+                auto drainFrame = m_impl->videoDecoder->drain();
+                if (!drainFrame.isValid()) break;
                 m_impl->frameCache->put(drainFrame);
                 if (drainFrame.pts >= pts - tolerance) {
                     if (options.requireExactMatch
@@ -771,7 +775,7 @@ VideoFrame pbVideoEngine::seekToPtsAccurate(int64_t pts, const SeekOptions& opti
                 lastFrame = drainFrame;
             }
             if (options.requireExactMatch) return {}; // EOS で一致なし
-            return lastFrame.isValid() ? lastFrame : drainFrame;
+            return lastFrame;
         }
 
         if (pkt.streamIndex == videoIdx) {
@@ -2211,6 +2215,72 @@ void placeNv12Fit(const OwnedNv12& src, OwnedNv12& dst) {
                        std::min(dh, dst.height) / 2);
 }
 
+/// 不透明度 alpha で黒の上に重ねた結果にする（alpha=0 で真っ黒）。
+/// BT.601 limited range なので黒は Y=16 / UV=128。
+void darkenNv12(OwnedNv12& img, float alpha) {
+    if (alpha >= 1.0f) return;
+    if (alpha <= 0.0f) { img.fillBlack(); return; }
+    const int a = static_cast<int>(alpha * 65536.0f + 0.5f);
+    for (auto& v : img.y)
+        v = static_cast<uint8_t>(16 + (((static_cast<int>(v) - 16) * a) / 65536));
+    for (auto& v : img.uv)
+        v = static_cast<uint8_t>(128 + (((static_cast<int>(v) - 128) * a) / 65536));
+}
+
+/// RGBA（ストレートアルファ）の重ね画像を NV12 フレームへアルファブレンドする。
+/// 色変換は BT.601 limited range（黒フレームや暗転と同じ規約）。クロマは 2x2 画素の
+/// アルファ加重平均で求め、文字の縁で色がにじまないようにする。
+void blendOverlayNv12(OwnedNv12& img, const OverlayImage& ov) {
+    if (ov.width <= 0 || ov.height <= 0 ||
+        ov.rgba.size() < static_cast<size_t>(ov.width) * ov.height * 4)
+        return;
+    const int W = img.width, H = img.height;
+    const int x0 = std::max(0, ov.x), y0 = std::max(0, ov.y);
+    const int x1 = std::min(W, ov.x + ov.width), y1 = std::min(H, ov.y + ov.height);
+    if (x0 >= x1 || y0 >= y1) return;
+    auto px = [&](int fx, int fy) -> const uint8_t* {
+        return &ov.rgba[(static_cast<size_t>(fy - ov.y) * ov.width + (fx - ov.x)) * 4];
+    };
+    // 輝度
+    for (int fy = y0; fy < y1; ++fy) {
+        uint8_t* yrow = &img.y[static_cast<size_t>(fy) * W];
+        for (int fx = x0; fx < x1; ++fx) {
+            const uint8_t* s = px(fx, fy);
+            const int a = s[3];
+            if (a == 0) continue;
+            const int yo = 16 + ((66 * s[0] + 129 * s[1] + 25 * s[2] + 128) >> 8);
+            yrow[fx] = static_cast<uint8_t>((yrow[fx] * (255 - a) + yo * a + 127) / 255);
+        }
+    }
+    // 色差（2x2 ブロック単位）
+    const int cx0 = x0 / 2, cy0 = y0 / 2;
+    const int cx1 = (x1 + 1) / 2, cy1 = (y1 + 1) / 2;
+    for (int cy = cy0; cy < cy1; ++cy) {
+        uint8_t* uvrow = &img.uv[static_cast<size_t>(cy) * W];
+        for (int cx = cx0; cx < cx1; ++cx) {
+            int aSum = 0, r = 0, g = 0, b = 0;
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    const int fx = cx * 2 + dx, fy = cy * 2 + dy;
+                    if (fx < x0 || fx >= x1 || fy < y0 || fy >= y1) continue;
+                    const uint8_t* s = px(fx, fy);
+                    aSum += s[3];
+                    r += s[0] * s[3];
+                    g += s[1] * s[3];
+                    b += s[2] * s[3];
+                }
+            if (aSum == 0) continue;
+            r /= aSum; g /= aSum; b /= aSum;
+            const int a = aSum / 4;
+            const int uo = 128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8);
+            const int vo = 128 + ((112 * r - 94 * g - 18 * b + 128) >> 8);
+            uint8_t* d = &uvrow[static_cast<size_t>(cx) * 2];
+            d[0] = static_cast<uint8_t>((d[0] * (255 - a) + uo * a + 127) / 255);
+            d[1] = static_cast<uint8_t>((d[1] * (255 - a) + vo * a + 127) / 255);
+        }
+    }
+}
+
 /// 1 ソースファイル分の順次デコーダ。出力時刻ごとに「その時刻までに表示されている
 /// 最新フレーム」を保持する（後退・大ジャンプ時のみ正確シーク）。
 struct TimelineSourceDecoder {
@@ -2438,6 +2508,11 @@ bool pbVideoEngine::exportTimelineRange(const EditTimeline& timeline,
                                   (tSec - ptsToSeconds(active->timelineStartPts, tlTb));
             if (dec->frameAt(srcSec)) {
                 placeNv12Fit(dec->image, outImage);
+                // クリップの不透明度（Opacity キーフレームがあればその時刻の値）で黒へ暗転。
+                const float alpha = std::clamp(
+                    timeline.evaluateProperty(active->id, ClipProperty::Opacity, tlPts),
+                    0.0f, 1.0f);
+                darkenNv12(outImage, alpha);
                 drawn = true;
             }
         }
@@ -2448,6 +2523,13 @@ bool pbVideoEngine::exportTimelineRange(const EditTimeline& timeline,
         const ClipId shot = drawn ? active->id : kInvalidClipId;
         if (n > 0 && shot != lastShot) vEncoder->forceKeyframeAtPts(n);
         lastShot = shot;
+
+        // テロップ等の重ね画像（クリップの有無・暗転に関係なく最前面に載せる）。
+        if (profile.overlayProvider) {
+            OverlayImage ov;
+            if (profile.overlayProvider(tSec, outImage.width, outImage.height, ov))
+                blendOverlayNv12(outImage, ov);
+        }
 
         VideoFrame vf;
         vf.pts = n;

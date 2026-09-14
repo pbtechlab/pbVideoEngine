@@ -235,7 +235,36 @@ pbve::pbVideoEngine engine;
 engine.exportTimelineRange(tl, 0, 6500000, profile);  // 0 s – 6.5 s, black where empty
 ```
 
+- **Opacity / fades**: a clip's opacity (`Clip::opacity`, or `ClipProperty::Opacity` keyframes
+  evaluated at each frame) is applied against black, so keyframes going 0→1 fade in from black
+  and 1→0 fade out to black.
+- **Overlays (captions, logos)**: set `profile.overlayProvider`. It is called for every output
+  frame with the timeline time and output size; fill an `OverlayImage` (RGBA, straight alpha, with
+  its top-left position) and return `true` to alpha-blend it on top of the frame. Overlays are
+  drawn after clip compositing and fades, and also on black stretches.
+
+```cpp
+profile.overlayProvider = [](double t, int w, int h, pbve::OverlayImage& out) {
+    if (t < 1.0 || t >= 3.0) return false;          // show between 1 s and 3 s
+    out.x = w / 4; out.y = h * 3 / 4;
+    out.width = w / 2; out.height = h / 10;
+    out.rgba.assign(static_cast<size_t>(out.width) * out.height * 4, 0);
+    for (size_t i = 0; i < out.rgba.size(); i += 4) {  // semi-transparent white bar
+        out.rgba[i] = out.rgba[i + 1] = out.rgba[i + 2] = 255;
+        out.rgba[i + 3] = 128;
+    }
+    return true;
+};
+```
+
 `exportTimeline()` does the same over the span covered by all non-muted clips.
+
+On Windows, quality-based encoding (`video.bitrate = 0`, `video.crf`) now really uses the Media
+Foundation quality rate-control mode (CRF mapped to `AVEncCommonQuality`), with an average bitrate
+estimated from resolution, frame rate and CRF as a fallback for encoders without that mode. It
+previously always encoded at 4 Mbps, which made fades lag and left afterimages after cuts.
+Accurate seeks near the end of a file (`seekToPtsAccurate`) now drain every frame the decoder is
+still holding, so they no longer return an earlier frame.
 `VideoEncoder::forceKeyframeAtPts()` now really requests an IDR from the OS encoder
 (Media Foundation: `CODECAPI_AVEncVideoForceKeyFrame`) for the frame with that PTS.
 

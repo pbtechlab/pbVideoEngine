@@ -232,7 +232,36 @@ pbve::pbVideoEngine engine;
 engine.exportTimelineRange(tl, 0, 6500000, profile);  // 0〜6.5 秒。空白は黒
 ```
 
+- **不透明度・フェード**: クリップの不透明度（`Clip::opacity`、または各フレーム時刻で評価する
+  `ClipProperty::Opacity` キーフレーム）を黒に対して適用します。0→1 のキーフレームで黒からの
+  フェードイン、1→0 で黒へのフェードアウトになります。
+- **重ね画像（テロップ・ロゴ）**: `profile.overlayProvider` を設定します。出力フレームごとに
+  タイムライン時刻と出力解像度を渡して呼ばれるので、`OverlayImage`（RGBA・ストレートアルファ・
+  左上座標）を埋めて `true` を返すと、そのフレームの最前面にアルファブレンドされます。
+  クリップの合成と暗転の後に描くため、黒の区間にも載ります。
+
+```cpp
+profile.overlayProvider = [](double t, int w, int h, pbve::OverlayImage& out) {
+    if (t < 1.0 || t >= 3.0) return false;          // 1〜3 秒だけ表示
+    out.x = w / 4; out.y = h * 3 / 4;
+    out.width = w / 2; out.height = h / 10;
+    out.rgba.assign(static_cast<size_t>(out.width) * out.height * 4, 0);
+    for (size_t i = 0; i < out.rgba.size(); i += 4) {  // 半透明の白い帯
+        out.rgba[i] = out.rgba[i + 1] = out.rgba[i + 2] = 255;
+        out.rgba[i + 3] = 128;
+    }
+    return true;
+};
+```
+
 `exportTimeline()` はミュートされていない全クリップが占める区間に対して同じ処理を行います。
+
+Windows の品質ベース符号化（`video.bitrate = 0`・`video.crf`）は、Media Foundation の品質レート制御
+（CRF を `AVEncCommonQuality` へ写像）を実際に使うようになりました。品質モード非対応のエンコーダ向けに、
+解像度・フレームレート・CRF から見積もった平均ビットレートも併せて設定します。以前は常に 4Mbps で
+符号化しており、フェードの明るさが遅れて追従したり、カット後に残像が残ったりしていました。
+ファイル末尾付近への正確シーク（`seekToPtsAccurate`）は、デコーダが抱えている末尾のフレームを
+すべて取り出すようになり、手前のフレームを返さなくなりました。
 `VideoEncoder::forceKeyframeAtPts()` は、その PTS のフレームで OS エンコーダへ実際に IDR を要求する
 ようになりました（Media Foundation: `CODECAPI_AVEncVideoForceKeyFrame`）。
 

@@ -22,6 +22,7 @@
 #include <d3d11_4.h>
 #include <dxgi.h>
 #include <algorithm>
+#include <cmath>
 
 // wmcodecdsp.h では CLSID_CMSH265EncoderMFT として宣言されており
 // wmcodecdspuuid.lib で実体提供される。
@@ -689,6 +690,45 @@ public:
         const int fpsDen = settings.frameRate.den > 0 ? settings.frameRate.den : 1;
         streamTimeBase_ = {fpsDen, fpsNum};
 
+        // レート制御。bitrate 指定なら CBR、0 なら CRF 値に基づく品質ベース。
+        // 以前は品質ベースでも固定 4Mbps で符号化しており、1080p では量子化が粗く
+        // フェード（明るさの連続変化）が遅れて追従する・カット後に残像が残るなどの
+        // 画質劣化があった。品質モード非対応の MFT でも破綻しないよう、平均ビットレートは
+        // 解像度・フレームレート・CRF から見積もった値を常に併せて設定する。
+        UINT32 avgBitrate = settings.bitrate > 0 ? static_cast<UINT32>(settings.bitrate) : 0;
+        {
+            ComPtr<ICodecAPI> codecApi;
+            const bool hasApi = SUCCEEDED(transform_.As(&codecApi)) && codecApi;
+            auto setUi4 = [&](const GUID& key, UINT32 value) {
+                if (!hasApi) return false;
+                VARIANT v;
+                VariantInit(&v);
+                v.vt = VT_UI4;
+                v.ulVal = value;
+                return SUCCEEDED(codecApi->SetValue(&key, &v));
+            };
+            if (settings.bitrate > 0) {
+                setUi4(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+            } else {
+                const int crf = std::clamp(settings.crf > 0 ? settings.crf : 23, 0, 51);
+                const double fps = static_cast<double>(fpsNum) / fpsDen;
+                // 0.12 bit/画素 を CRF 23 相当とし、CRF が 6 下がるごとに倍にする。
+                const double est = static_cast<double>(width_) * height_ * fps * 0.12 *
+                                   std::pow(2.0, (23.0 - crf) / 6.0);
+                avgBitrate = static_cast<UINT32>(std::clamp(est, 1.0e6, 1.2e8));
+                if (setUi4(CODECAPI_AVEncCommonRateControlMode,
+                           eAVEncCommonRateControlMode_Quality)) {
+                    // AVEncCommonQuality は 0..100（大きいほど高品質）。CRF(0..51) を反転写像。
+                    setUi4(CODECAPI_AVEncCommonQuality,
+                           static_cast<UINT32>(std::lround(100.0 - crf * 100.0 / 51.0)));
+                } else {
+                    setUi4(CODECAPI_AVEncCommonRateControlMode,
+                           eAVEncCommonRateControlMode_UnconstrainedVBR);
+                }
+            }
+        }
+        if (avgBitrate == 0) avgBitrate = 4000000;
+
         // 入力メディアタイプ（NV12）を設定する
         ComPtr<IMFMediaType> inputType;
         HRESULT hr = MFCreateMediaType(&inputType);
@@ -714,7 +754,7 @@ public:
         MFSetAttributeRatio(outputType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
         MFSetAttributeRatio(outputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         outputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        outputType->SetUINT32(MF_MT_AVG_BITRATE, settings.bitrate > 0 ? settings.bitrate : 4000000);
+        outputType->SetUINT32(MF_MT_AVG_BITRATE, avgBitrate);
         // H.264/HEVC エンコーダ MFT は「出力タイプを先に設定してから入力タイプを設定」する
         // 必要がある。逆順だと SetInputType / ProcessInput が
         // MF_E_TRANSFORM_TYPE_NOT_SET (0xC00D6D60) で失敗し、映像が一切出力されない。
