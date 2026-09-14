@@ -787,6 +787,27 @@ public:
                         const ExportProfile& profile,
                         ProgressCallback progressCb = nullptr);
 
+    /**
+     * @brief タイムラインの指定区間を合成して 1 本の動画にエクスポートする
+     *
+     * [startPts, endPts)（timeline.getTimeBase() 基準）を出力フレームレートで走査し、
+     * 各時刻で最前面（zOrder 最大）の映像クリップのソースフレームを配置する。
+     * 複数のソースファイルを跨いでよく、クリップが無い時刻は黒フレームになる。
+     * 本エンジンでファイルを開いておく必要はない（ソースは内部で個別に開く）。
+     *
+     * - 出力解像度: profile.video.width/height。0 なら最初の映像クリップのソース寸法。
+     *   寸法の異なるソースはアスペクト比を保って縮小/拡大し、余白は黒。
+     * - 出力フレームレート: profile.video.frameRate。未指定なら最初の映像クリップのソース。
+     * - 音声: profile.externalAudioData を区間先頭=0秒として mux する（空なら音声なし）。
+     *
+     * @return 成功=true。キャンセル時は false で getLastError()==ExportCancelled。
+     */
+    bool exportTimelineRange(const EditTimeline& timeline,
+                             int64_t startPts,
+                             int64_t endPts,
+                             const ExportProfile& profile,
+                             ProgressCallback progressCb = nullptr);
+
     // ============================================================
     // フェーズ2: Premiereクラス - タスク12: プロキシメディア
     // ============================================================

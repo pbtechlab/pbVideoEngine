@@ -192,8 +192,52 @@ if (!ok && engine.getLastError() == pbve::PbveError::ExportCancelled) {
 cancelButtonThread.join();
 ```
 
-`exportTimeline()` internally delegates to `exportRange()`, so the same `profile.cancelRequested`
-flag also cancels a timeline export.
+The same `profile.cancelRequested` flag also cancels `exportTimeline()` / `exportTimelineRange()`.
+
+### Export a range of an edit timeline (multiple sources, gaps rendered black)
+
+`exportTimelineRange()` renders `[startPts, endPts)` of an `EditTimeline` into one video.
+It walks the range at the output frame rate and, for every output frame, places the frame of
+the front-most clip (highest track `zOrder`) at that time. Clips may come from different source
+files, and **times where no clip is present are encoded as black frames**. The engine does not
+need a file of its own to be open — each source is opened internally.
+
+- **Resolution**: `profile.video.width/height`; `0` uses the source size of the first clip in the
+  range. Sources of a different size are scaled to fit (aspect ratio kept, borders black).
+- **Frame rate**: `profile.video.frameRate`; unset uses the source rate of the first clip.
+- **Audio**: `profile.externalAudioData`, treated as starting at the beginning of the range
+  (no audio when empty).
+- **Cuts**: an IDR keyframe is forced whenever the displayed clip changes (including into and out
+  of black), so no ghost of the previous shot remains after a cut.
+
+```cpp
+pbve::EditTimeline tl;
+const pbve::TimeBase tb{1, 1000000};           // microseconds
+tl.setTimeBase(tb);
+const pbve::TrackId v1 = tl.addTrack("V1");
+
+pbve::Clip a;
+a.source.filePath = "a.mp4";
+a.source.videoStreamIndex = 0;
+a.timeBase = tb;
+a.timelineStartPts = 500000;                   // placed at 0.5 s
+a.sourceInPts = 1000000;                        // uses a.mp4 from 1.0 s ...
+a.sourceOutPts = 3000000;                       // ... to 3.0 s
+tl.addClip(v1, a);
+// add more clips (other files) the same way ...
+
+pbve::ExportProfile profile;
+profile.outputPath = "out.mp4";
+profile.video.codec = pbve::VideoCodec::H264;
+profile.video.frameRate = {30, 1};
+
+pbve::pbVideoEngine engine;
+engine.exportTimelineRange(tl, 0, 6500000, profile);  // 0 s – 6.5 s, black where empty
+```
+
+`exportTimeline()` does the same over the span covered by all non-muted clips.
+`VideoEncoder::forceKeyframeAtPts()` now really requests an IDR from the OS encoder
+(Media Foundation: `CODECAPI_AVEncVideoForceKeyFrame`) for the frame with that PTS.
 
 ### macOS-only: export as ProRes HQ
 
@@ -328,7 +372,7 @@ pbVideoEngine/
 | Keyframe animation | `KeyframeEngine` — `addKeyframe()` / `evaluate()` | Linear / Bezier / Hold / EaseIn / EaseOut |
 | Undo/Redo | `EditHistory` — `undo()` / `redo()` | Operation history management via the Command pattern |
 | FCPXML/EDL export | `exportFcpXml()` / `exportEdl()` | FCPXML v1.10 / CMX3600 EDL formats |
-| Timeline export | `exportTimeline()` | Encodes the edited result out to H.264/AAC, etc. |
+| Timeline export | `exportTimeline()` / `exportTimelineRange()` | Composites clips from multiple sources into one H.264/HEVC + AAC file; empty time is black |
 | Proxy media | `registerProxyMedia()` / `setUseProxyMedia()` | Improves edit responsiveness using low-resolution proxies |
 
 ---

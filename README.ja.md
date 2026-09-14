@@ -191,8 +191,50 @@ if (!ok && engine.getLastError() == pbve::PbveError::ExportCancelled) {
 cancelButtonThread.join();
 ```
 
-`exportTimeline()` は内部で `exportRange()` に処理を委譲するため、同じ
-`profile.cancelRequested` フラグでタイムラインのエクスポートもキャンセルできます。
+同じ `profile.cancelRequested` フラグで `exportTimeline()` / `exportTimelineRange()` もキャンセルできます。
+
+### 編集タイムラインの区間をエクスポート（複数ソース・空白は黒）
+
+`exportTimelineRange()` は `EditTimeline` の `[startPts, endPts)` を 1 本の動画に書き出します。
+区間を出力フレームレートで走査し、各出力フレームにその時刻で最前面（トラックの `zOrder` が最大）の
+クリップのフレームを配置します。クリップは別々のソースファイルでよく、**クリップの無い時刻は黒フレーム**
+になります。エンジン自身でファイルを開いておく必要はありません（各ソースは内部で開きます）。
+
+- **解像度**: `profile.video.width/height`。`0` なら区間内で最初のクリップのソース寸法。寸法の異なる
+  ソースはアスペクト比を保って拡縮し、余白は黒。
+- **フレームレート**: `profile.video.frameRate`。未指定なら最初のクリップのソースのレート。
+- **音声**: `profile.externalAudioData` を区間先頭から始まる音声として mux（空なら音声なし）。
+- **カット**: 表示クリップが切り替わるたび（黒との出入りを含む）に IDR キーフレームを強制するため、
+  カット後に前のショットの残像が残りません。
+
+```cpp
+pbve::EditTimeline tl;
+const pbve::TimeBase tb{1, 1000000};           // マイクロ秒
+tl.setTimeBase(tb);
+const pbve::TrackId v1 = tl.addTrack("V1");
+
+pbve::Clip a;
+a.source.filePath = "a.mp4";
+a.source.videoStreamIndex = 0;
+a.timeBase = tb;
+a.timelineStartPts = 500000;                   // 0.5 秒に配置
+a.sourceInPts = 1000000;                        // a.mp4 の 1.0 秒から
+a.sourceOutPts = 3000000;                       // 3.0 秒まで
+tl.addClip(v1, a);
+// 他のファイルのクリップも同様に追加 ...
+
+pbve::ExportProfile profile;
+profile.outputPath = "out.mp4";
+profile.video.codec = pbve::VideoCodec::H264;
+profile.video.frameRate = {30, 1};
+
+pbve::pbVideoEngine engine;
+engine.exportTimelineRange(tl, 0, 6500000, profile);  // 0〜6.5 秒。空白は黒
+```
+
+`exportTimeline()` はミュートされていない全クリップが占める区間に対して同じ処理を行います。
+`VideoEncoder::forceKeyframeAtPts()` は、その PTS のフレームで OS エンコーダへ実際に IDR を要求する
+ようになりました（Media Foundation: `CODECAPI_AVEncVideoForceKeyFrame`）。
 
 ### macOS 専用: ProRes HQ でエクスポート
 
@@ -327,7 +369,7 @@ pbVideoEngine/
 | キーフレームアニメーション | `KeyframeEngine` — `addKeyframe()` / `evaluate()` | Linear / Bezier / Hold / EaseIn / EaseOut |
 | Undo/Redo | `EditHistory` — `undo()` / `redo()` | Commandパターンによる操作履歴管理 |
 | FCPXML/EDLエクスポート | `exportFcpXml()` / `exportEdl()` | FCPXML v1.10 / CMX3600 EDL形式 |
-| タイムラインエクスポート | `exportTimeline()` | 編集結果を H.264/AAC 等にエンコード出力 |
+| タイムラインエクスポート | `exportTimeline()` / `exportTimelineRange()` | 複数ソースのクリップを合成して 1 本の H.264/HEVC + AAC に出力。空白は黒 |
 | プロキシメディア | `registerProxyMedia()` / `setUseProxyMedia()` | 低解像度プロキシで編集応答性を向上 |
 
 ---

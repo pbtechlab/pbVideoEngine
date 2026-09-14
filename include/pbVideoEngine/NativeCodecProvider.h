@@ -47,6 +47,9 @@ public:
     virtual std::string getEncoderName() const = 0;
     virtual PbveError getLastError() const = 0;
     virtual void close() = 0;
+    /// 次に encode() するフレームをキーフレーム（IDR）にするよう要求する。
+    /// OS エンコーダが強制キーフレームに対応していない場合は何もしない。
+    virtual void requestKeyframe() {}
 };
 
 class INativeAudioDecoder {

@@ -70,24 +70,26 @@ EncodedPacket VideoEncoder::encode(const VideoFrame& frame) {
     // キーフレーム強制判定
     // ・forcedKeyframePts に frame.pts が含まれる場合
     // ・keyframeIntervalFrames > 0 かつ N フレーム目の場合
-    // 現時点では hint は EncodedPacket に付与する
-    // （プロバイダー側のキーフレーム強制は OS API 経由で別途実装）
+    // 該当フレームは OS エンコーダへ IDR 要求を出してからエンコードする。
+    // （エンコーダは複数フレームを先読みするため、返るパケットはこのフレームのものとは
+    //   限らない。キーフレーム判定は各パケットの isKeyFrame をエンコーダ出力から得る）
     // --------------------------------------------------------
-    const bool isForcedByPts = (m_impl->forcedKeyframePts.count(frame.pts) > 0);
+    const auto forced = m_impl->forcedKeyframePts.find(frame.pts);
+    const bool isForcedByPts = (forced != m_impl->forcedKeyframePts.end());
     const bool isForcedByInterval = (m_impl->keyframeIntervalFrames > 0)
         && (m_impl->encodedFrameCount % m_impl->keyframeIntervalFrames == 0);
+    if (isForcedByPts) m_impl->forcedKeyframePts.erase(forced);
 
     m_impl->encodedFrameCount++;
+
+    if (isForcedByPts || isForcedByInterval) {
+        m_impl->provider->requestKeyframe();
+    }
 
     auto pkt = m_impl->provider->encode(frame);
 
     if (!pkt.isValid()) {
         m_impl->lastError = m_impl->provider->getLastError();
-    }
-
-    // キーフレーム強制フラグをパケットに反映する（ヒント用途）
-    if (isForcedByPts || isForcedByInterval) {
-        pkt.isKeyFrame = true;
     }
 
     return pkt;

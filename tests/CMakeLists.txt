@@ -23,6 +23,17 @@ target_include_directories(pbve_seek_regression_test PRIVATE
 )
 
 # ============================================================
+# pbve_timeline_export_test: タイムライン区間エクスポート（複数クリップ・空白は黒）
+# ============================================================
+add_executable(pbve_timeline_export_test test_timeline_export.cpp)
+
+target_link_libraries(pbve_timeline_export_test PRIVATE pbVideoEngine)
+
+target_include_directories(pbve_timeline_export_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+# ============================================================
 # CTest 登録
 #
 # テスト実行方法:
@@ -45,8 +56,10 @@ if(PBVE_TEST_VIDEO_FILE STREQUAL "")
     # ファイル未指定: ファイルを要するテストはスキップされる
     add_test(NAME pbve_basic_test COMMAND pbve_test)
     add_test(NAME pbve_seek_regression_test COMMAND pbve_seek_regression_test)
+    add_test(NAME pbve_timeline_export_test COMMAND pbve_timeline_export_test)
 else()
     # ファイル指定あり: コマンドライン引数としてパスを渡す
     add_test(NAME pbve_basic_test COMMAND pbve_test "${PBVE_TEST_VIDEO_FILE}")
     add_test(NAME pbve_seek_regression_test COMMAND pbve_seek_regression_test "${PBVE_TEST_VIDEO_FILE}")
+    add_test(NAME pbve_timeline_export_test COMMAND pbve_timeline_export_test "${PBVE_TEST_VIDEO_FILE}")
 endif()

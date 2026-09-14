@@ -123,6 +123,22 @@ else()
         "静的リンク時はソースコードを開示するか、オブジェクトファイルを提供する必要があります。")
 endif()
 
+# Windows SDK 10.0.26100 の guiddef.h は GUID の inline operator== を、MSVCの
+# COFFシンボル表へ文字どおり "==" という外部名で出力する。CMakeの
+# WINDOWS_EXPORT_ALL_SYMBOLS はそれも exports.def に収集してしまい、LINKが
+# 不正なexport名として LNK2001 を起こす。SDK/WRLはこの演算子を内部でも使うため
+# 無効化せず、自動生成後の.defから無効な単独行だけをリンク直前に除外する。
+if(WIN32 AND PBVE_BUILD_SHARED)
+    add_custom_command(TARGET pbVideoEngine PRE_LINK
+        COMMAND ${CMAKE_COMMAND}
+            -DDEF_FILE=${CMAKE_CURRENT_BINARY_DIR}/pbVideoEngine.dir/$<CONFIG>/exports.def
+            -DOBJECTS_FILE=${CMAKE_CURRENT_BINARY_DIR}/pbVideoEngine.dir/$<CONFIG>/objects.txt
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/FilterWindowsExports.cmake
+        COMMENT "Filtering invalid Windows SDK symbols from exports.def"
+        VERBATIM
+    )
+endif()
+
 target_include_directories(pbVideoEngine
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

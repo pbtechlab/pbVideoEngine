@@ -14,6 +14,8 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <wmcodecdsp.h>
+#include <codecapi.h>  // CODECAPI_AVEncVideoForceKeyFrame
+#include <strmif.h>    // ICodecAPI
 // D3D11 Video Acceleration サポートに必要なヘッダ
 #include <d3d11.h>
 // ID3D11Multithread（マルチスレッド保護）は d3d11_4.h で宣言される
@@ -878,6 +880,20 @@ public:
         }
         transform_.Reset();
         activeHwAccel_ = HwAccelType::None;
+    }
+
+    void requestKeyframe() override {
+        if (!transform_) return;
+        // 次の ProcessInput のフレームを IDR にする（H.264/HEVC エンコーダ MFT 共通）。
+        // 非対応 MFT では QueryInterface か SetValue が失敗するだけで、エンコードは続行する。
+        ComPtr<ICodecAPI> codecApi;
+        if (SUCCEEDED(transform_.As(&codecApi)) && codecApi) {
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = 1;
+            codecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+        }
     }
 
 private:

@@ -40,6 +40,7 @@
 #include <cmath>
 #include <map>
 #include <algorithm>
+#include <cctype>
 
 namespace pbve {
 
@@ -2016,39 +2017,479 @@ bool pbVideoEngine::exportEdl(const EditTimeline& timeline,
 bool pbVideoEngine::exportTimeline(const EditTimeline& timeline,
                                     const ExportProfile& profile,
                                     ProgressCallback progressCb) {
-    // コールバック安全性: mutex 内では範囲計算のみ行い、
-    // progressCb を呼ぶ exportRange() は mutex 外で実行する
+    // 全トラックのクリップが占める範囲を求め、その区間を合成エクスポートする。
     int64_t startPts = INT64_MAX;
     int64_t endPts   = INT64_MIN;
-    {
+    for (const auto& trackId : timeline.getAllTrackIds()) {
+        const Track* track = timeline.getTrack(trackId);
+        if (!track || track->mute) continue;
+        for (const auto& clip : track->clips) {
+            startPts = std::min(startPts, clip.timelineStartPts);
+            endPts   = std::max(endPts, clip.timelineEndPts());
+        }
+    }
+    if (startPts == INT64_MAX || endPts <= startPts) {
         std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
-        if (!m_impl->isOpen) {
-            m_impl->setError(PbveError::NotInitialized, "exportTimeline: no file open");
-            return false;
+        m_impl->setError(PbveError::InvalidArgument, "exportTimeline: no active clips");
+        return false;
+    }
+    return exportTimelineRange(timeline, startPts, endPts, profile, progressCb);
+}
+
+namespace {
+
+/// エンコーダ入力用に所有バッファを持つ NV12 画像（幅・高さは偶数）。
+struct OwnedNv12 {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> y;   ///< width*height
+    std::vector<uint8_t> uv;  ///< (width/2)*(height/2)*2（UV インターリーブ）
+
+    void allocate(int w, int h) {
+        width = w;
+        height = h;
+        y.assign(static_cast<size_t>(w) * h, 16);          // 黒（BT.601 limited）
+        uv.assign(static_cast<size_t>(w / 2) * (h / 2) * 2, 128);
+    }
+    void fillBlack() {
+        std::fill(y.begin(), y.end(), static_cast<uint8_t>(16));
+        std::fill(uv.begin(), uv.end(), static_cast<uint8_t>(128));
+    }
+};
+
+/// デコード済みフレームを、同寸（偶数に切り下げ）の所有 NV12 へ変換する。
+/// デコーダのデータ平面は次のデコードで上書きされるため、必ずここでコピーする。
+bool frameToOwnedNv12(const VideoFrame& f, OwnedNv12& out) {
+    if (!f.isValid() || f.isHwFrame || f.data.empty() || !f.data[0]) return false;
+    const int w = f.width & ~1;
+    const int h = f.height & ~1;
+    if (w <= 0 || h <= 0) return false;
+    out.allocate(w, h);
+    const int cw = w / 2, ch = h / 2;
+    auto stride = [&](size_t i, int fallback) {
+        return (i < f.linesize.size() && f.linesize[i] > 0) ? f.linesize[i] : fallback;
+    };
+
+    switch (f.format) {
+    case PixelFormat::NV12:
+    case PixelFormat::NV21: {
+        if (f.data.size() < 2 || !f.data[1]) return false;
+        const int ys = stride(0, f.width), uvs = stride(1, f.width);
+        const bool swap = (f.format == PixelFormat::NV21);
+        for (int r = 0; r < h; ++r)
+            std::memcpy(&out.y[static_cast<size_t>(r) * w], f.data[0] + static_cast<size_t>(r) * ys,
+                        static_cast<size_t>(w));
+        for (int r = 0; r < ch; ++r) {
+            const uint8_t* s = f.data[1] + static_cast<size_t>(r) * uvs;
+            uint8_t* d = &out.uv[static_cast<size_t>(r) * w];
+            for (int c = 0; c < cw; ++c) {
+                d[c * 2]     = s[c * 2 + (swap ? 1 : 0)];
+                d[c * 2 + 1] = s[c * 2 + (swap ? 0 : 1)];
+            }
         }
-        const auto& tracks = timeline.getAllTrackIds();
-        if (tracks.empty()) {
-            m_impl->setError(PbveError::InvalidArgument, "exportTimeline: timeline is empty");
-            return false;
+        return true;
+    }
+    case PixelFormat::YUV420P: {
+        if (f.data.size() < 3 || !f.data[1] || !f.data[2]) return false;
+        const int ys = stride(0, f.width), us = stride(1, f.width / 2),
+                  vs = stride(2, f.width / 2);
+        for (int r = 0; r < h; ++r)
+            std::memcpy(&out.y[static_cast<size_t>(r) * w], f.data[0] + static_cast<size_t>(r) * ys,
+                        static_cast<size_t>(w));
+        for (int r = 0; r < ch; ++r) {
+            const uint8_t* u = f.data[1] + static_cast<size_t>(r) * us;
+            const uint8_t* v = f.data[2] + static_cast<size_t>(r) * vs;
+            uint8_t* d = &out.uv[static_cast<size_t>(r) * w];
+            for (int c = 0; c < cw; ++c) { d[c * 2] = u[c]; d[c * 2 + 1] = v[c]; }
         }
-        // 全トラックの開始/終了PTSを収集して全体範囲を計算する
-        for (const auto& trackId : tracks) {
+        return true;
+    }
+    case PixelFormat::P010LE: {
+        if (f.data.size() < 2 || !f.data[1]) return false;
+        // 10bit 値は上位ビットに詰められているので上位 8bit を採る。
+        const int ys = stride(0, f.width * 2), uvs = stride(1, f.width * 2);
+        auto rd = [](const uint8_t* p) {
+            uint16_t v; std::memcpy(&v, p, 2); return static_cast<uint8_t>(v >> 8);
+        };
+        for (int r = 0; r < h; ++r) {
+            const uint8_t* s = f.data[0] + static_cast<size_t>(r) * ys;
+            for (int c = 0; c < w; ++c) out.y[static_cast<size_t>(r) * w + c] = rd(s + c * 2);
+        }
+        for (int r = 0; r < ch; ++r) {
+            const uint8_t* s = f.data[1] + static_cast<size_t>(r) * uvs;
+            uint8_t* d = &out.uv[static_cast<size_t>(r) * w];
+            for (int c = 0; c < cw * 2; ++c) d[c] = rd(s + c * 2);
+        }
+        return true;
+    }
+    case PixelFormat::RGBA:
+    case PixelFormat::BGRA: {
+        const int s4 = stride(0, f.width * 4);
+        const bool bgra = (f.format == PixelFormat::BGRA);
+        auto rgbAt = [&](int x, int yy, int& R, int& G, int& B) {
+            const uint8_t* p = f.data[0] + static_cast<size_t>(yy) * s4 + static_cast<size_t>(x) * 4;
+            R = bgra ? p[2] : p[0];
+            G = p[1];
+            B = bgra ? p[0] : p[2];
+        };
+        for (int r = 0; r < h; ++r) {
+            for (int c = 0; c < w; ++c) {
+                int R, G, B;
+                rgbAt(c, r, R, G, B);
+                out.y[static_cast<size_t>(r) * w + c] =
+                    static_cast<uint8_t>(16 + ((66 * R + 129 * G + 25 * B + 128) >> 8));
+            }
+        }
+        for (int r = 0; r < ch; ++r) {
+            for (int c = 0; c < cw; ++c) {
+                int sr = 0, sg = 0, sb = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        int R, G, B;
+                        rgbAt(c * 2 + dx, r * 2 + dy, R, G, B);
+                        sr += R; sg += G; sb += B;
+                    }
+                sr /= 4; sg /= 4; sb /= 4;
+                uint8_t* d = &out.uv[static_cast<size_t>(r) * w + static_cast<size_t>(c) * 2];
+                d[0] = static_cast<uint8_t>(128 + ((-38 * sr - 74 * sg + 112 * sb + 128) >> 8));
+                d[1] = static_cast<uint8_t>(128 + ((112 * sr - 94 * sg - 18 * sb + 128) >> 8));
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+/// 1 プレーン（チャンネル数 ch のインターリーブ）をバイリニアで拡縮して dst の矩形へ書く。
+void scalePlaneBilinear(const uint8_t* src, int sw, int sh, int ch,
+                        uint8_t* dst, int dstStride, int dx0, int dy0, int dw, int dh) {
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    const double fx = static_cast<double>(sw) / dw;
+    const double fy = static_cast<double>(sh) / dh;
+    for (int r = 0; r < dh; ++r) {
+        const double syf = std::max(0.0, (r + 0.5) * fy - 0.5);
+        const int y0 = std::min(sh - 1, static_cast<int>(syf));
+        const int y1 = std::min(sh - 1, y0 + 1);
+        const double wy = syf - y0;
+        uint8_t* d = dst + static_cast<size_t>(dy0 + r) * dstStride + static_cast<size_t>(dx0) * ch;
+        const uint8_t* row0 = src + static_cast<size_t>(y0) * sw * ch;
+        const uint8_t* row1 = src + static_cast<size_t>(y1) * sw * ch;
+        for (int c = 0; c < dw; ++c) {
+            const double sxf = std::max(0.0, (c + 0.5) * fx - 0.5);
+            const int x0 = std::min(sw - 1, static_cast<int>(sxf));
+            const int x1 = std::min(sw - 1, x0 + 1);
+            const double wx = sxf - x0;
+            for (int k = 0; k < ch; ++k) {
+                const double top = row0[x0 * ch + k] * (1.0 - wx) + row0[x1 * ch + k] * wx;
+                const double bot = row1[x0 * ch + k] * (1.0 - wx) + row1[x1 * ch + k] * wx;
+                d[c * ch + k] = static_cast<uint8_t>(top * (1.0 - wy) + bot * wy + 0.5);
+            }
+        }
+    }
+}
+
+/// src をアスペクト比を保って dst（黒で塗り潰し済みでなくてよい）へ配置する。余白は黒。
+void placeNv12Fit(const OwnedNv12& src, OwnedNv12& dst) {
+    if (src.width == dst.width && src.height == dst.height) {
+        dst.y = src.y;
+        dst.uv = src.uv;
+        return;
+    }
+    dst.fillBlack();
+    const double scale = std::min(static_cast<double>(dst.width) / src.width,
+                                  static_cast<double>(dst.height) / src.height);
+    const int dw = std::max(2, static_cast<int>(src.width * scale + 0.5) & ~1);
+    const int dh = std::max(2, static_cast<int>(src.height * scale + 0.5) & ~1);
+    const int ox = ((dst.width - std::min(dw, dst.width)) / 2) & ~1;
+    const int oy = ((dst.height - std::min(dh, dst.height)) / 2) & ~1;
+    scalePlaneBilinear(src.y.data(), src.width, src.height, 1, dst.y.data(), dst.width,
+                       ox, oy, std::min(dw, dst.width), std::min(dh, dst.height));
+    scalePlaneBilinear(src.uv.data(), src.width / 2, src.height / 2, 2, dst.uv.data(),
+                       dst.width, ox / 2, oy / 2, std::min(dw, dst.width) / 2,
+                       std::min(dh, dst.height) / 2);
+}
+
+/// 1 ソースファイル分の順次デコーダ。出力時刻ごとに「その時刻までに表示されている
+/// 最新フレーム」を保持する（後退・大ジャンプ時のみ正確シーク）。
+struct TimelineSourceDecoder {
+    std::unique_ptr<pbVideoEngine> engine;
+    bool opened = false;
+    double frameDur = 1.0 / 30.0;  ///< ソースの 1 フレーム長 [秒]
+    double heldSec = -1.0;         ///< 保持フレームの表示時刻
+    bool sequential = false;       ///< decodeNextFrame で前進してよい状態か
+    bool eof = false;
+    bool hasImage = false;
+    OwnedNv12 image;
+
+    bool open(const std::string& path) {
+        engine = std::make_unique<pbVideoEngine>();
+        if (!engine->open(path)) return false;
+        const StreamInfo info = engine->getStreamInfo();
+        if (!info.hasVideo()) return false;
+        const auto& fr = info.videoStreams[0].frameRate;
+        if (fr.num > 0 && fr.den > 0) frameDur = static_cast<double>(fr.den) / fr.num;
+        opened = true;
+        return true;
+    }
+
+    /// ソース内時刻 srcSec に表示されるフレームを image に用意する。
+    bool frameAt(double srcSec) {
+        if (!opened) return false;
+        const double eps = frameDur * 0.25;
+        const bool behind = hasImage && srcSec < heldSec - eps;
+        const bool farAhead = hasImage && srcSec > heldSec + std::max(1.0, frameDur * 12);
+        if (!sequential || !hasImage || behind || farAhead) {
+            VideoFrame f = engine->seekToSecondsAccurate(std::max(0.0, srcSec));
+            eof = false;
+            if (f.isValid() && frameToOwnedNv12(f, image)) {
+                heldSec = f.presentationTimeSec();
+                hasImage = true;
+                sequential = true;
+            } else {
+                sequential = false;
+            }
+            return hasImage;
+        }
+        // 次フレームの表示時刻が目標以下である間だけ前進する（先の絵を出さない）。
+        while (!eof && heldSec + frameDur <= srcSec + eps) {
+            VideoFrame f = engine->decodeNextFrame();
+            if (!f.isValid()) { eof = true; break; }  // 素材末尾: 直近フレームを保持
+            const double t = f.presentationTimeSec();
+            if (t + eps < heldSec) continue;           // 並べ替え残りの古いフレーム
+            if (t + frameDur <= srcSec + eps) { heldSec = t; continue; } // まだ手前
+            if (frameToOwnedNv12(f, image)) hasImage = true;
+            heldSec = t;
+            break;
+        }
+        return hasImage;
+    }
+};
+
+} // namespace
+
+bool pbVideoEngine::exportTimelineRange(const EditTimeline& timeline,
+                                         int64_t startPts,
+                                         int64_t endPts,
+                                         const ExportProfile& profile,
+                                         ProgressCallback progressCb) {
+    const auto setErr = [this](PbveError e, const std::string& msg) {
+        std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+        m_impl->setError(e, msg);
+        return false;
+    };
+    const auto cancelled = [&profile]() -> bool {
+        return profile.cancelRequested != nullptr &&
+               profile.cancelRequested->load(std::memory_order_relaxed);
+    };
+
+    const TimeBase tlTb = timeline.getTimeBase();
+    if (tlTb.num <= 0 || tlTb.den <= 0 || endPts <= startPts)
+        return setErr(PbveError::InvalidArgument, "exportTimelineRange: invalid range");
+    const double rangeStartSec = ptsToSeconds(startPts, tlTb);
+    const double rangeEndSec   = ptsToSeconds(endPts, tlTb);
+
+    // --- 出力寸法/レートの既定値: 区間内で最初に現れる映像クリップのソース ---
+    VideoEncodeSettings vs = profile.video;
+    {
+        const Clip* first = nullptr;
+        for (const auto& trackId : timeline.getAllTrackIds()) {
             const Track* track = timeline.getTrack(trackId);
             if (!track || track->mute) continue;
             for (const auto& clip : track->clips) {
-                if (clip.timelineStartPts < startPts) startPts = clip.timelineStartPts;
-                int64_t clipEnd = clip.timelineStartPts
-                                  + (clip.sourceOutPts - clip.sourceInPts);
-                if (clipEnd > endPts) endPts = clipEnd;
+                if (clip.source.filePath.empty() || clip.timelineEndPts() <= startPts ||
+                    clip.timelineStartPts >= endPts)
+                    continue;
+                if (!first || clip.timelineStartPts < first->timelineStartPts) first = &clip;
             }
         }
-        if (startPts == INT64_MAX || endPts == INT64_MIN) {
-            m_impl->setError(PbveError::InvalidArgument, "exportTimeline: no active clips");
-            return false;
+        if (first && (vs.width <= 0 || vs.height <= 0 ||
+                      vs.frameRate.num <= vs.frameRate.den)) {
+            pbVideoEngine probe;
+            if (probe.open(first->source.filePath)) {
+                const StreamInfo info = probe.getStreamInfo();
+                if (info.hasVideo()) {
+                    const auto& vsi = info.videoStreams[0];
+                    if (vs.width <= 0 || vs.height <= 0) {
+                        vs.width = vsi.width;
+                        vs.height = vsi.height;
+                    }
+                    // 1fps 以下はプレースホルダ扱い（exportRange と同じ規則）
+                    if (vs.frameRate.num <= vs.frameRate.den &&
+                        vsi.frameRate.num > 0 && vsi.frameRate.den > 0)
+                        vs.frameRate = vsi.frameRate;
+                }
+            }
         }
-    } // ← mutex をここで解放
-    // mutex 外で exportRange を呼ぶ（progressCb がコールバック内から API を呼べる）
-    return exportRange(startPts, endPts, profile, progressCb);
+    }
+    if (vs.width <= 0 || vs.height <= 0) { vs.width = 1920; vs.height = 1080; }
+    if (vs.frameRate.num <= vs.frameRate.den) vs.frameRate = TimeBase{30, 1};
+    vs.width &= ~1;
+    vs.height &= ~1;
+    const double fps = static_cast<double>(vs.frameRate.num) / vs.frameRate.den;
+    const TimeBase outTb{vs.frameRate.den, vs.frameRate.num};  // 1 PTS = 1 フレーム
+    const int64_t totalFrames =
+        std::max<int64_t>(1, static_cast<int64_t>(std::llround((rangeEndSec - rangeStartSec) * fps)));
+
+    std::string fmtName = "mp4";
+    if (const auto dot = profile.outputPath.find_last_of('.'); dot != std::string::npos) {
+        fmtName = profile.outputPath.substr(dot + 1);
+        for (char& c : fmtName) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    auto muxer = std::make_unique<Muxer>();
+    if (!muxer->open(profile.outputPath, fmtName))
+        return setErr(PbveError::IoError, "Cannot open output: " + profile.outputPath);
+
+    auto vEncoder = std::make_unique<VideoEncoder>();
+    if (!vEncoder->init(vs, m_impl->hwAccelMgr.get()))
+        return setErr(PbveError::EncodeFailed, "Video encoder init failed");
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_impl->mutex);
+        m_impl->lastVideoEncoderName = vEncoder->getEncoderName();
+    }
+
+    const bool useExternalAudio = !profile.externalAudioData.empty() &&
+                                  profile.externalAudioChannels > 0 &&
+                                  !profile.externalAudioData[0].empty();
+    std::unique_ptr<AudioEncoder> aEncoder;
+    if (useExternalAudio && !profile.copyAudioStream) {
+        aEncoder = std::make_unique<AudioEncoder>();
+        if (!aEncoder->init(profile.audio)) aEncoder.reset();  // 音声なしで続行
+    }
+    if (!muxer->writeHeader())
+        return setErr(PbveError::IoError, "Muxer writeHeader failed");
+
+    const int extCh = aEncoder ? profile.externalAudioChannels : 0;
+    const int extSR = profile.externalAudioSampleRate > 0 ? profile.externalAudioSampleRate : 48000;
+    const int64_t rangeSamples =
+        static_cast<int64_t>(std::llround((rangeEndSec - rangeStartSec) * extSR));
+    const int64_t extTotal = aEncoder
+        ? std::min<int64_t>(static_cast<int64_t>(profile.externalAudioData[0].size()), rangeSamples)
+        : 0;
+    if (aEncoder) muxer->preallocateAudioTrack(extSR, extCh, profile.audio.codec, profile.audio.bitrate);
+    int64_t extPos = 0;
+    // 区間先頭からの経過秒 untilSec までの外部音声をチャンク単位で書き込む（映像とインターリーブ）。
+    const auto writeAudioUpTo = [&](double untilSec) {
+        if (!aEncoder) return;
+        const int64_t target = std::min<int64_t>(extTotal, static_cast<int64_t>(untilSec * extSR));
+        constexpr int kChunk = 1024;
+        while (extPos < target && !cancelled()) {
+            const int n = static_cast<int>(std::min<int64_t>(kChunk, target - extPos));
+            AudioFrame af;
+            af.pts = extPos;
+            af.timeBase = TimeBase{1, extSR};
+            af.sampleRate = extSR;
+            af.channels = extCh;
+            af.numSamples = n;
+            af.format = SampleFormat::FLT;
+            af.data.resize(1);
+            af.data[0].resize(static_cast<size_t>(n) * extCh * sizeof(float));
+            auto* dst = reinterpret_cast<float*>(af.data[0].data());
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < extCh; ++c) {
+                    const float v = (c < static_cast<int>(profile.externalAudioData.size()))
+                        ? profile.externalAudioData[c][static_cast<size_t>(extPos + i)] : 0.0f;
+                    dst[i * extCh + c] = std::clamp(v, -1.0f, 1.0f);
+                }
+            auto enc = aEncoder->encode(af);
+            if (enc.isValid()) muxer->writePacket(enc);
+            extPos += n;
+        }
+    };
+
+    // --- 映像ループ: 出力フレームごとに最前面クリップのソースフレーム、無ければ黒 ---
+    std::map<std::string, std::unique_ptr<TimelineSourceDecoder>> decoders;
+    std::string lastSourcePath;
+    ClipId lastShot = kInvalidClipId - 1;  // 直前フレームの表示内容（クリップID / 黒=kInvalidClipId）
+    OwnedNv12 outImage;
+    outImage.allocate(vs.width, vs.height);
+
+    for (int64_t n = 0; n < totalFrames; ++n) {
+        if (cancelled())
+            return setErr(PbveError::ExportCancelled, "Export cancelled: " + profile.outputPath);
+
+        const double tSec = rangeStartSec + static_cast<double>(n) / fps;
+        const int64_t tlPts = secondsToPts(tSec + 1e-9, tlTb);
+        const Clip* active = nullptr;
+        for (const Clip* c : timeline.getActiveClipsSorted(tlPts))
+            if (!c->source.filePath.empty()) active = c;  // 昇順なので最後が最前面
+
+        bool drawn = false;
+        if (active) {
+            const std::string& path = active->source.filePath;
+            // 使わなくなったソースは閉じる（同時に保持するデコーダは直近 2 本まで）
+            if (path != lastSourcePath && decoders.size() >= 2) {
+                for (auto it = decoders.begin(); it != decoders.end();) {
+                    if (it->first != lastSourcePath && it->first != path) it = decoders.erase(it);
+                    else ++it;
+                }
+            }
+            auto& dec = decoders[path];
+            if (!dec) {
+                dec = std::make_unique<TimelineSourceDecoder>();
+                if (!dec->open(path))
+                    m_impl->log(LogLevel::Warning, "exportTimelineRange: cannot open " + path);
+            }
+            lastSourcePath = path;
+            const TimeBase ctb = (active->timeBase.num > 0 && active->timeBase.den > 0)
+                                     ? active->timeBase : tlTb;
+            const double srcSec = ptsToSeconds(active->sourceInPts, ctb) +
+                                  (tSec - ptsToSeconds(active->timelineStartPts, tlTb));
+            if (dec->frameAt(srcSec)) {
+                placeNv12Fit(dec->image, outImage);
+                drawn = true;
+            }
+        }
+        if (!drawn) outImage.fillBlack();
+
+        // カット（別クリップへの切替・黒との出入り）では IDR にする。差分符号化のままだと
+        // 高い量子化で前のショットの残像が数フレーム残る（黒区間に前の映像が透ける）。
+        const ClipId shot = drawn ? active->id : kInvalidClipId;
+        if (n > 0 && shot != lastShot) vEncoder->forceKeyframeAtPts(n);
+        lastShot = shot;
+
+        VideoFrame vf;
+        vf.pts = n;
+        vf.timeBase = outTb;
+        vf.width = outImage.width;
+        vf.height = outImage.height;
+        vf.format = PixelFormat::NV12;
+        vf.data = {outImage.y.data(), outImage.uv.data()};
+        vf.linesize = {outImage.width, outImage.width};
+        auto encoded = vEncoder->encode(vf);
+        if (encoded.isValid()) muxer->writePacket(encoded);
+
+        writeAudioUpTo(static_cast<double>(n + 1) / fps);
+        if (progressCb) progressCb(static_cast<double>(n + 1) / totalFrames * 0.99);
+    }
+
+    if (cancelled())
+        return setErr(PbveError::ExportCancelled, "Export cancelled: " + profile.outputPath);
+
+    while (true) {
+        auto ep = vEncoder->drain();
+        if (!ep.isValid()) break;
+        muxer->writePacket(ep);
+    }
+    vEncoder.reset();
+    if (aEncoder) muxer->markVideoAsFinished();
+    writeAudioUpTo(rangeEndSec - rangeStartSec + 1.0);
+    if (aEncoder) {
+        while (true) {
+            auto ep = aEncoder->drain();
+            if (!ep.isValid()) break;
+            muxer->writePacket(ep);
+        }
+    }
+    if (cancelled())
+        return setErr(PbveError::ExportCancelled, "Export cancelled: " + profile.outputPath);
+    if (!muxer->finalize())
+        return setErr(PbveError::IoError, "Muxer finalize failed");
+
+    if (progressCb) progressCb(1.0);
+    m_impl->log(LogLevel::Info, "Timeline export completed: " + profile.outputPath);
+    return true;
 }
 
 // ============================================================
