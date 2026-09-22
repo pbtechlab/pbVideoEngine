@@ -12,6 +12,8 @@
 #include <wrl/client.h>
 #include <windows.h>
 
+#include <cmath>
+#include <deque>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -71,13 +73,14 @@ int parseNalLengthSizeFromCodecConfig(VideoCodec codec, const std::vector<uint8_
 int64_t hnsToPts(LONGLONG hns, const TimeBase& tb) {
     if (tb.num <= 0 || tb.den <= 0) return 0;
     const long double sec = static_cast<long double>(hns) / 10000000.0L;
-    return static_cast<int64_t>(sec * tb.den / tb.num);
+    // 100ns 単位からの変換は四捨五入する（切り捨てると 1024 サンプルが 1023 になる）。
+    return static_cast<int64_t>(std::llround(sec * tb.den / tb.num));
 }
 
 LONGLONG ptsToHns(int64_t pts, const TimeBase& tb) {
     if (tb.num <= 0 || tb.den <= 0) return 0;
     const long double sec = static_cast<long double>(pts) * tb.num / tb.den;
-    return static_cast<LONGLONG>(sec * 10000000.0L);
+    return static_cast<LONGLONG>(std::llround(sec * 10000000.0L));
 }
 
 } // namespace
@@ -93,6 +96,61 @@ struct Demuxer::Impl {
 
     DWORD videoMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
     DWORD audioMfStream = MF_SOURCE_READER_INVALID_STREAM_INDEX;
+
+    // 先頭の音声パケットの時刻補正用。Media Foundation はエディットリストで負の時刻になる
+    // 先頭パケット（AAC のプライミング）を 0 に丸めて返すため、次のパケットと時刻が重なる。
+    // 開いた直後／シーク直後の最初の音声パケットだけ次の音声パケットまで保留し、重なって
+    // いれば「次の時刻 − 自分の長さ」へ直す（間の映像パケットは順序を保って後に出す）。
+    bool firstAudioPending = true;
+    bool hasHeldAudio = false;
+    RawPacket heldAudio;
+    std::deque<RawPacket> queued;
+
+    void resetAudioStart() {
+        firstAudioPending = true;
+        hasHeldAudio = false;
+        heldAudio = RawPacket{};
+        queued.clear();
+    }
+
+    RawPacket next() {
+        for (;;) {
+            if (!queued.empty()) {
+                RawPacket p = std::move(queued.front());
+                queued.pop_front();
+                return p;
+            }
+            RawPacket p = readOne();
+            if (!p.isValid()) {
+                if (hasHeldAudio) { // 終端: 保留分をそのまま出す
+                    hasHeldAudio = false;
+                    return std::move(heldAudio);
+                }
+                return p;
+            }
+            if (p.streamIndex != defaultAudioIdx) {
+                if (hasHeldAudio) { queued.push_back(std::move(p)); continue; }
+                return p;
+            }
+            if (firstAudioPending) {
+                firstAudioPending = false;
+                heldAudio = std::move(p);
+                hasHeldAudio = true;
+                continue;
+            }
+            if (hasHeldAudio) {
+                hasHeldAudio = false;
+                if (heldAudio.duration > 0 && heldAudio.pts + heldAudio.duration / 2 > p.pts) {
+                    heldAudio.pts = p.pts - heldAudio.duration;
+                    heldAudio.dts = heldAudio.pts;
+                }
+                queued.push_front(std::move(heldAudio)); // 保留分 → 間の映像 → 今回の順
+                queued.push_back(std::move(p));
+                continue;
+            }
+            return p;
+        }
+    }
 
     bool initReader(const std::string& path) {
         if (!ensureMfStarted()) {
@@ -320,6 +378,7 @@ bool Demuxer::open(const std::string& path) {
     if (!m_impl->initReader(path)) return false;
     if (!m_impl->buildStreamInfo(path)) return false;
     m_impl->opened = true;
+    m_impl->resetAudioStart();
     m_impl->lastError = PbveError::None;
     return true;
 }
@@ -340,7 +399,7 @@ StreamInfo Demuxer::getStreamInfo() const { return m_impl->cachedInfo; }
 RawPacket Demuxer::readNextPacket() {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     if (!m_impl->opened) return {};
-    return m_impl->readOne();
+    return m_impl->next();
 }
 
 bool Demuxer::seekToPts(int streamIndex, int64_t pts) {
@@ -355,6 +414,7 @@ bool Demuxer::seekToPts(int streamIndex, int64_t pts) {
     var.hVal.QuadPart = ptsToHns(pts, tb);
     HRESULT hr = m_impl->reader->SetCurrentPosition(GUID_NULL, var);
     PropVariantClear(&var);
+    m_impl->resetAudioStart();
     if (FAILED(hr)) {
         m_impl->lastError = PbveError::SeekFailed;
         return false;

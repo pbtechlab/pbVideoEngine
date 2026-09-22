@@ -178,13 +178,14 @@ static ComPtr<IMFTransform> findVideoEncoderMFT(
 int64_t ptsToHns(int64_t pts, const TimeBase& tb) {
     if (tb.num <= 0 || tb.den <= 0) return 0;
     const long double sec = static_cast<long double>(pts) * tb.num / tb.den;
-    return static_cast<int64_t>(sec * 10000000.0L);
+    return static_cast<int64_t>(std::llround(sec * 10000000.0L));
 }
 
 int64_t hnsToPts(int64_t hns, const TimeBase& tb) {
     if (tb.num <= 0 || tb.den <= 0) return 0;
     const long double sec = static_cast<long double>(hns) / 10000000.0L;
-    return static_cast<int64_t>(sec * tb.den / tb.num);
+    // 100ns 単位からの変換は四捨五入する（切り捨てると 1024 サンプルが 1023 になる）。
+    return static_cast<int64_t>(std::llround(sec * tb.den / tb.num));
 }
 
 bool ensureMediaFoundationStarted() {

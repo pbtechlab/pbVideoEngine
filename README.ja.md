@@ -15,6 +15,7 @@ Windows 10+ / macOS Apple Silicon M1+ 対応の C++17 動画・音声エンジ�
 - **HW 失敗時は SW 自動フォールバック**: `VideoEncodeSettings::allowHwFallback = true` がデフォルト。`VideoDecoder::init()` の `priority` パラメータで HW/SW を明示選択可能
 - **PTS ベースタイムライン**: フレーム番号管理禁止。常に PTS + time_base で管理
 - **Audio マスタークロック**: 動画は音声タイムラインに追従
+- **音声タイムスタンプのサンプル精度（Windows）**: Media Foundation は MP4 のエディットリストで負の時刻になる AAC 先頭（プライミング）パケットを 0 として返すため、開いた直後／シーク直後の最初の音声パケットを次のパケットまで保留し、本来の時刻へ戻す。これでデコードした音声が映像とサンプル単位で揃う。100ns ↔ PTS の変換は四捨五入（1024 サンプルが 1023 にならない）
 - **Mac/Win 完全共通 API**: 単一ヘッダ `pbVideoEngine.h` で両プラットフォーム対応
 - **正確シーク**: `seekToPtsAccurate()` / `seekToSecondsAccurate()` によるキーフレーム + GOP 内順次デコードでフレーム単位の精度を実現
 - **色空間変換・HDR→SDR トーンマッピング**: `setColorSpaceConversion()` で HDR(PQ/HLG) → SDR BT.709 変換（Reinhard トーンマッピング）をサポート

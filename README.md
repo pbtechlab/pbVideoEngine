@@ -15,6 +15,7 @@ A C++17 video/audio engine for Windows 10+ and macOS Apple Silicon M1+.
 - **Automatic SW fallback on HW failure**: `VideoEncodeSettings::allowHwFallback = true` by default. The `priority` parameter of `VideoDecoder::init()` lets you explicitly choose HW/SW ordering
 - **PTS-based timeline**: frame-number bookkeeping is forbidden. Everything is managed via PTS + time_base
 - **Audio master clock**: video follows the audio timeline
+- **Sample-accurate audio timestamps (Windows)**: Media Foundation reports the first AAC priming packet (negative time from the MP4 edit list) as 0; the demuxer holds the first audio packet after open/seek and restores its real time from the next packet, so decoded audio lines up with video to the sample. 100 ns ↔ PTS conversions are rounded (1024 samples stay 1024)
 - **Fully shared Mac/Win API**: a single header, `pbVideoEngine.h`, covers both platforms
 - **Accurate seek**: `seekToPtsAccurate()` / `seekToSecondsAccurate()` achieve frame-accurate positioning via keyframe + sequential in-GOP decoding
 - **Color space conversion / HDR→SDR tone mapping**: `setColorSpaceConversion()` supports HDR (PQ/HLG) → SDR BT.709 conversion (Reinhard tone mapping)
