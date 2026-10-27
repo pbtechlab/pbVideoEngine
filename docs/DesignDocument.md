@@ -849,7 +849,7 @@ ctest --output-on-failure
 platform\windows\build_windows.bat Release
 ```
 
-または SSH でビルドサーバー（build-host）にて:
+または Windows の開発環境にて:
 
 ```cmd
 cmake -S . -B build\windows -G "Visual Studio 17 2022" -A x64 ^

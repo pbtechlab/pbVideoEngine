@@ -313,6 +313,9 @@ struct VideoStreamInfo {
     std::string profile;         ///< コーデックプロファイル（例: "High"）
     std::vector<uint8_t> codecConfig;   ///< avcC/hvcC等のコーデック設定データ（コンテナ由来）
     int nalLengthSize = 4;              ///< length-prefixed NAL長フィールドバイト数（通常4）
+    /// Optional OS-native compressed type (Windows: IMFMediaType). Retains codec
+    /// attributes needed by WMV/VC-1 decoders that cannot be reconstructed from SPS/PPS.
+    std::shared_ptr<void> nativeMediaType;
 };
 
 /// 音声ストリーム情報
@@ -544,6 +547,7 @@ struct VideoEncodeSettings {
     PixelFormat pixelFormat = PixelFormat::None;  ///< None=自動
     HwAccelType preferredHwAccel = HwAccelType::None;  ///< None=自動選択
     bool allowHwFallback = true;  ///< HW失敗時のSWフォールバック許可
+    bool lowLatency = false;     ///< Disable encoder reorder delay for timeline-constrained renders.
 };
 
 /// 音声エンコード設定

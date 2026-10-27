@@ -9,6 +9,9 @@ A C++17 video/audio engine for Windows 10+ and macOS Apple Silicon M1+.
 
 ## Features
 
+- **Windows container decoding and seeking**: preserve the native compressed media type for WMV3/VC-1 initialization, retry unsupported D3D decoder types in software, retain packet DTS and HDR transfer characteristics, and read all selected tracks through their own end of stream. Seeking reselects the tracks and resets pending packet state.
+- **Timed Windows encoding**: `VideoEncodeSettings::lowLatency = true` requests low-latency encoding with no B-frame reorder delay for timeline-constrained renders. It defaults to `false`. `VideoStreamInfo::nativeMediaType` retains an optional shared Windows `IMFMediaType`; applications and the DLL must be rebuilt together after this public structure change.
+
 - **Zero FFmpeg dependency**: macOS = VideoToolbox + AVFoundation + AudioToolbox, Windows = Media Foundation MFT
 - **LGPL-free composition**: safe for commercial use (no third-party license obligations)
 - **HW acceleration first**: macOS = VideoToolbox (Apple Silicon HW), Windows = D3D11VA / MFT

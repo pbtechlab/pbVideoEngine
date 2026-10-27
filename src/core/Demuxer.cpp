@@ -48,6 +48,8 @@ std::wstring utf8ToWide(const std::string& s) {
 VideoCodec mfVideoSubtypeToCodec(const GUID& subtype) {
     if (subtype == MFVideoFormat_H264) return VideoCodec::H264;
     if (subtype == MFVideoFormat_HEVC) return VideoCodec::HEVC;
+    if (subtype == MFVideoFormat_WMV3) return VideoCodec::WMV3;
+    if (subtype == MFVideoFormat_WVC1) return VideoCodec::VC1;
     return VideoCodec::None;
 }
 
@@ -103,10 +105,16 @@ struct Demuxer::Impl {
     // いれば「次の時刻 − 自分の長さ」へ直す（間の映像パケットは順序を保って後に出す）。
     bool firstAudioPending = true;
     bool hasHeldAudio = false;
+    bool videoEnded = false;
+    bool audioEnded = false;
     RawPacket heldAudio;
     std::deque<RawPacket> queued;
 
     void resetAudioStart() {
+        videoEnded = defaultVideoIdx < 0;
+        audioEnded = defaultAudioIdx < 0;
+        if (reader && defaultVideoIdx >= 0) reader->SetStreamSelection(videoMfStream, TRUE);
+        if (reader && defaultAudioIdx >= 0) reader->SetStreamSelection(audioMfStream, TRUE);
         firstAudioPending = true;
         hasHeldAudio = false;
         heldAudio = RawPacket{};
@@ -206,6 +214,10 @@ struct Demuxer::Impl {
                     vsi.streamIndex = 0;
                     vsi.codec = mfVideoSubtypeToCodec(subtype);
                     vsi.codecName = "native";
+                    mt->AddRef();
+                    vsi.nativeMediaType = std::shared_ptr<void>(mt.Get(), [](void* p) {
+                        static_cast<IMFMediaType*>(p)->Release();
+                    });
                     vsi.timeBase = {1, 10000000};
                     vsi.durationSec = cachedInfo.durationSec;
                     vsi.durationPts = secondsToPts(vsi.durationSec, vsi.timeBase);
@@ -213,6 +225,16 @@ struct Demuxer::Impl {
                     MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h);
                     vsi.width = static_cast<int>(w);
                     vsi.height = static_cast<int>(h);
+                    UINT32 transfer = 0;
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_TRANSFER_FUNCTION, &transfer))) {
+                        if (transfer == MFVideoTransFunc_2084) {
+                            vsi.transferCharacteristics = TransferCharacteristics::SMPTE2084;
+                            vsi.isHDR = true;
+                        } else if (transfer == MFVideoTransFunc_HLG) {
+                            vsi.transferCharacteristics = TransferCharacteristics::ARIB_STD_B67;
+                            vsi.isHDR = true;
+                        }
+                    }
                     UINT32 frNum = 0, frDen = 0;
                     if (SUCCEEDED(MFGetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, &frNum, &frDen)) && frDen != 0) {
                         vsi.frameRate = {static_cast<int>(frNum), static_cast<int>(frDen)};
@@ -225,6 +247,14 @@ struct Demuxer::Impl {
                         vsi.codecConfig.resize(blobSize);
                         mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, vsi.codecConfig.data(), blobSize, nullptr);
                         vsi.nalLengthSize = parseNalLengthSizeFromCodecConfig(vsi.codec, vsi.codecConfig);
+                    }
+                    // Windows Media Video stores its decoder initialization bytes in
+                    // MF_MT_USER_DATA instead of the H.264 sequence-header attribute.
+                    if (vsi.codecConfig.empty()
+                        && (vsi.codec == VideoCodec::WMV3 || vsi.codec == VideoCodec::VC1)
+                        && SUCCEEDED(mt->GetBlobSize(MF_MT_USER_DATA, &blobSize)) && blobSize > 0) {
+                        vsi.codecConfig.resize(blobSize);
+                        mt->GetBlob(MF_MT_USER_DATA, vsi.codecConfig.data(), blobSize, nullptr);
                     }
 
                     cachedInfo.videoStreams.push_back(vsi);
@@ -305,58 +335,68 @@ struct Demuxer::Impl {
     RawPacket readOne() {
         RawPacket rp;
         if (!reader) return rp;
+        for (int eventCount = 0; eventCount < 4096; ++eventCount) {
+            if (videoEnded && audioEnded) return {};
+            DWORD actualStream = 0;
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            ComPtr<IMFSample> sample;
+            HRESULT hr = reader->ReadSample(MF_SOURCE_READER_ANY_STREAM, 0, &actualStream, &flags, &ts, &sample);
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+                lastError = PbveError::IoError;
+                return {};
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (actualStream == videoMfStream) videoEnded = true;
+                if (actualStream == audioMfStream) audioEnded = true;
+                reader->SetStreamSelection(actualStream, FALSE);
+                if (!sample) continue;
+            }
+            if (!sample) {
+                continue;
+            }
 
-        DWORD actualStream = 0;
-        DWORD flags = 0;
-        LONGLONG ts = 0;
-        ComPtr<IMFSample> sample;
-        HRESULT hr = reader->ReadSample(MF_SOURCE_READER_ANY_STREAM, 0, &actualStream, &flags, &ts, &sample);
-        if (FAILED(hr)) {
-            lastError = PbveError::IoError;
-            return {};
-        }
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-            return {};
-        }
-        if (!sample) {
-            return {};
-        }
+            const bool isVideo = (actualStream == videoMfStream);
+            const bool isAudio = (actualStream == audioMfStream);
+            if (!isVideo && !isAudio) {
+                continue;
+            }
 
-        const bool isVideo = (actualStream == videoMfStream);
-        const bool isAudio = (actualStream == audioMfStream);
-        if (!isVideo && !isAudio) {
-            return {};
-        }
+            rp.streamIndex = isVideo ? defaultVideoIdx : defaultAudioIdx;
+            rp.timeBase = isVideo
+                ? (cachedInfo.videoStreams.empty() ? TimeBase{1,10000000} : cachedInfo.videoStreams[0].timeBase)
+                : (cachedInfo.audioStreams.empty() ? TimeBase{1,10000000} : cachedInfo.audioStreams[0].timeBase);
+            rp.pts = hnsToPts(ts, rp.timeBase);
+            rp.dts = rp.pts;
+            UINT64 decodeTime = 0;
+            if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &decodeTime)))
+                rp.dts = hnsToPts(static_cast<LONGLONG>(decodeTime), rp.timeBase);
 
-        rp.streamIndex = isVideo ? defaultVideoIdx : defaultAudioIdx;
-        rp.timeBase = isVideo
-            ? (cachedInfo.videoStreams.empty() ? TimeBase{1,10000000} : cachedInfo.videoStreams[0].timeBase)
-            : (cachedInfo.audioStreams.empty() ? TimeBase{1,10000000} : cachedInfo.audioStreams[0].timeBase);
-        rp.pts = hnsToPts(ts, rp.timeBase);
-        rp.dts = rp.pts;
+            LONGLONG durHns = 0;
+            if (SUCCEEDED(sample->GetSampleDuration(&durHns))) {
+                rp.duration = hnsToPts(durHns, rp.timeBase);
+            }
 
-        LONGLONG durHns = 0;
-        if (SUCCEEDED(sample->GetSampleDuration(&durHns))) {
-            rp.duration = hnsToPts(durHns, rp.timeBase);
-        }
-
-        DWORD totalLen = 0;
-        if (SUCCEEDED(sample->GetTotalLength(&totalLen)) && totalLen > 0) {
-            ComPtr<IMFMediaBuffer> buf;
-            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                BYTE* p = nullptr;
-                DWORD maxLen = 0, curLen = 0;
-                if (SUCCEEDED(buf->Lock(&p, &maxLen, &curLen)) && p) {
-                    rp.data.assign(p, p + curLen);
-                    buf->Unlock();
+            DWORD totalLen = 0;
+            if (SUCCEEDED(sample->GetTotalLength(&totalLen)) && totalLen > 0) {
+                ComPtr<IMFMediaBuffer> buf;
+                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                    BYTE* p = nullptr;
+                    DWORD maxLen = 0, curLen = 0;
+                    if (SUCCEEDED(buf->Lock(&p, &maxLen, &curLen)) && p) {
+                        rp.data.assign(p, p + curLen);
+                        buf->Unlock();
+                    }
                 }
             }
-        }
 
-        UINT32 clean = 0;
-        sample->GetUINT32(MFSampleExtension_CleanPoint, &clean);
-        rp.isKeyFrame = (clean != 0);
-        return rp;
+            UINT32 clean = 0;
+            sample->GetUINT32(MFSampleExtension_CleanPoint, &clean);
+            rp.isKeyFrame = (clean != 0);
+            return rp;
+        }
+        lastError = PbveError::IoError;
+        return {};
     }
 };
 

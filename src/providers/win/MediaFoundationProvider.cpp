@@ -378,6 +378,14 @@ public:
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
+        if (streamInfo.nativeMediaType
+            && (codec_ == VideoCodec::WMV3 || codec_ == VideoCodec::VC1)) {
+            auto* nativeType = static_cast<IMFMediaType*>(streamInfo.nativeMediaType.get());
+            if (FAILED(nativeType->CopyAllItems(inputType.Get()))) {
+                lastError_ = PbveError::CodecNotFound;
+                return false;
+            }
+        }
         inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inputType->SetGUID(MF_MT_SUBTYPE, inputSubtype);
         MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width_ > 0 ? width_ : 16, height_ > 0 ? height_ : 16);
@@ -385,10 +393,20 @@ public:
         // これが無いと H.264/HEVC デコーダ MFT がシーケンスヘッダを認識できず
         // フレームを 1 枚もデコードできない。
         if (!codecConfig_.empty()) {
-            inputType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, codecConfig_.data(),
+            const GUID& configKey = (codec_ == VideoCodec::WMV3 || codec_ == VideoCodec::VC1)
+                ? MF_MT_USER_DATA : MF_MT_MPEG_SEQUENCE_HEADER;
+            inputType->SetBlob(configKey, codecConfig_.data(),
                                static_cast<UINT32>(codecConfig_.size()));
         }
-        transform_->SetInputType(0, inputType.Get(), 0);
+        hr = transform_->SetInputType(0, inputType.Get(), 0);
+        if (FAILED(hr)) {
+            if (preferHW && allowSwFallback) {
+                close();
+                return init(streamInfo, nullptr, {HwAccelType::None});
+            }
+            lastError_ = PbveError::CodecNotFound;
+            return false;
+        }
 
         // 出力メディアタイプを設定する（NV12 を優先。見つからなければ最初の候補を使用）
         bool outputTypeSet = false;
@@ -411,6 +429,10 @@ public:
         }
 
         if (!outputTypeSet) {
+            if (preferHW && allowSwFallback) {
+                close();
+                return init(streamInfo, nullptr, {HwAccelType::None});
+            }
             lastError_ = PbveError::CodecNotFound;
             return false;
         }
@@ -700,6 +722,14 @@ public:
         {
             ComPtr<ICodecAPI> codecApi;
             const bool hasApi = SUCCEEDED(transform_.As(&codecApi)) && codecApi;
+            if (hasApi && settings.lowLatency) {
+                VARIANT lowLatency; VariantInit(&lowLatency);
+                lowLatency.vt = VT_BOOL; lowLatency.boolVal = VARIANT_TRUE;
+                codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &lowLatency);
+                VARIANT bFrames; VariantInit(&bFrames);
+                bFrames.vt = VT_UI4; bFrames.ulVal = 0;
+                codecApi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &bFrames);
+            }
             auto setUi4 = [&](const GUID& key, UINT32 value) {
                 if (!hasApi) return false;
                 VARIANT v;

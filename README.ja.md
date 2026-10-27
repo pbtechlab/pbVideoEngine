@@ -9,6 +9,9 @@ Windows 10+ / macOS Apple Silicon M1+ 対応の C++17 動画・音声エンジ�
 
 ## 特徴
 
+- **Windowsのコンテナ読み込みとシーク**: WMV3/VC-1の初期化に必要なネイティブ圧縮メディア型を保持し、D3Dで受け付けない型はソフトウェアで再試行。パケットのDTSとHDR伝達特性を保持し、選択した各トラックをそれぞれ終端まで読み込みます。シーク時はトラックを再選択し、保留パケットを初期化します。
+- **時間制約のあるWindowsエンコード**: `VideoEncodeSettings::lowLatency = true` で低遅延とBフレーム並べ替え遅延の抑制を要求できます。既定値は `false`。`VideoStreamInfo::nativeMediaType` は任意のWindows `IMFMediaType`を共有所有で保持します。この公開構造体の変更後は、アプリとDLLを両方再ビルドしてください。
+
 - **FFmpeg ゼロ依存**: macOS = VideoToolbox + AVFoundation + AudioToolbox、Windows = Media Foundation MFT
 - **LGPL フリー構成**: 商用利用可能（サードパーティライセンス義務なし）
 - **HW アクセラレーション優先**: macOS = VideoToolbox (Apple Silicon HW)、Windows = D3D11VA / MFT
